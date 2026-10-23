@@ -87,6 +87,8 @@ pub struct Sentinel {
     only_active: bool,
     /// 只显示别人用户开的
     only_others: bool,
+    /// 标题里的域名这一刻是否被悬停（用来决定它的颜色）
+    link_hot: bool,
     last_snap_ts: u64,
     /// 最近一次操作的结果，显示在底部，别让人猜「点下去到底成没成」。
     notice: Option<(String, Color32)>,
@@ -235,6 +237,7 @@ impl Sentinel {
             query: String::new(),
             only_active: false,
             only_others: false,
+            link_hot: false,
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -260,6 +263,7 @@ impl Sentinel {
             query: String::new(),
             only_active: false,
             only_others: false,
+            link_hot: false,
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -518,12 +522,24 @@ impl Sentinel {
 
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("天网哨兵").size(12.5).color(theme::TEXT));
-                    ui.label(
-                        RichText::new("· Skynet.Club")
-                            .size(10.5)
-                            .color(theme::FAINT),
-                    );
-                    if link_icon(ui) {
+                    // 域名本身就是入口：平时跟副标题同灰度，悬停提亮、光标变手型。
+                    // 颜色必须在绘制前定，而悬停结果绘制后才有——所以用上一帧的
+                    // 悬停状态决定这一帧的颜色，差一帧肉眼看不出来。
+                    let hot = self.link_hot;
+                    let text = RichText::new("· Skynet.Club")
+                        .size(10.5)
+                        .color(if hot { theme::TEXT } else { theme::FAINT });
+                    let resp = ui
+                        .add(egui::Label::new(text).sense(Sense::click()))
+                        .on_hover_text("打开 skynet.club");
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.hovered() != self.link_hot {
+                        self.link_hot = resp.hovered();
+                        ui.ctx().request_repaint();
+                    }
+                    if resp.clicked() {
                         crate::platform::open_url("https://skynet.club");
                     }
 
@@ -1384,34 +1400,6 @@ fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
         }
     }
     resp.clicked()
-}
-
-/// 手绘的外链图标：一个方框 + 一支指到框外的箭头。
-/// 不用 `↗` 之类字符——CJK 字体里这些符号宽度和字形都不稳，容易变成空框。
-/// 返回是否被点。
-fn link_icon(ui: &mut Ui) -> bool {
-    // 20px、线宽 1.4、颜色用 DIM：16px + FAINT 在深色顶栏上几乎是不可见的。
-    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-    let c = if resp.hovered() { theme::TEXT } else { theme::DIM };
-    let stroke = Stroke::new(1.4, c);
-    let p = ui.painter();
-    // 悬停时给一块底：不然图标太素，用户不知道该往哪点
-    if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(2), theme::FIELD);
-    }
-    // 开口方框 + 箭头从缺口穿出（Material 的 open_in_new 形状）。
-    // 框刻意不闭合：右上角留缺口，箭头才像「从里面跳到外面」，
-    // 线条也不会互相交叉——之前那版就是交叉了，20px 下显得碎。
-    let o = rect.min;
-    let pt = |x: f32, y: f32| pos2(o.x + x, o.y + y);
-    p.line_segment([pt(3.0, 17.0), pt(3.0, 6.0)], stroke); // 左边
-    p.line_segment([pt(3.0, 17.0), pt(13.0, 17.0)], stroke); // 下边
-    p.line_segment([pt(13.0, 17.0), pt(13.0, 12.0)], stroke); // 右下短竖
-    p.line_segment([pt(3.0, 6.0), pt(8.0, 6.0)], stroke); // 上边一小段
-    p.line_segment([pt(8.0, 12.0), pt(17.0, 3.0)], stroke); // 箭杆
-    p.line_segment([pt(17.0, 3.0), pt(11.0, 3.0)], stroke); // 箭头横
-    p.line_segment([pt(17.0, 3.0), pt(17.0, 9.0)], stroke); // 箭头竖
-    resp.on_hover_text("打开 skynet.club").clicked()
 }
 
 /// 一行是否通过筛选。q 已转小写；空 q 表示不按关键词筛。
