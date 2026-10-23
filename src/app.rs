@@ -297,26 +297,33 @@ impl Sentinel {
             ctx.request_repaint();
         }
 
+        self.sync_selection();
+        if let Some(sel) = self.selected.clone() {
+            if !self.snap.apps.iter().any(|a| a.key == sel) && !self.waves.contains_key(&sel) {
+                self.selected = self.snap.apps.first().map(|a| a.key.clone());
+            }
+        }
+    }
+
+    /// 决定当前选中哪一行。抽出来是为了能直接测——这里曾经有个 bug：
+    /// pinned 旋钮每帧都把选中项按回去，用户点谁都会在下一帧跳回原值。
+    fn sync_selection(&mut self) {
+        // QA 旋钮只认一次：命中后立刻清空，之后选择权交回用户。
         if let Some(name) = self.pinned.clone() {
             if let Some(a) = self.snap.apps.iter().find(|a| a.name == name) {
                 self.selected = Some(a.key.clone());
                 self.user_picked = true;
+                self.pinned = None;
             }
         }
-        // 首屏默认选中流量最大的那条，右栏不会空着、窗口也不会跳。
-        // 用户一旦自己点选过就不再接管。
-        if self.selected.is_none() {
-            self.selected = self.snap.apps.first().map(|a| a.key.clone());
-        }
+        // 用户没自己选过时，跟着第一行（列表按累计流量排，第一行就是最活跃的）。
         if !self.user_picked {
             if let Some(first) = self.snap.apps.first() {
                 self.selected = Some(first.key.clone());
             }
         }
-        if let Some(sel) = self.selected.clone() {
-            if !self.snap.apps.iter().any(|a| a.key == sel) && !self.waves.contains_key(&sel) {
-                self.selected = self.snap.apps.first().map(|a| a.key.clone());
-            }
+        if self.selected.is_none() {
+            self.selected = self.snap.apps.first().map(|a| a.key.clone());
         }
     }
 
@@ -1363,6 +1370,42 @@ mod tests {
         assert_eq!(sb, "CLOSEW"); // 缩写后正好 6 列
         assert!(peer_a.is_ascii() && peer_b.is_ascii());
         assert!(sa.is_ascii() && sb.is_ascii());
+    }
+
+    /// 回归：QA 旋钮不能长期劫持选中项。
+    /// 曾经的 bug——pinned 每帧把 selected 按回同一个应用，用户点谁都在下一帧跳回去。
+    #[test]
+    fn pinned_lets_go_after_one_frame() {
+        let snap = snapshot(false); // k1=curl, k2=sshd
+        let mut s = Sentinel::for_test(snap.clone());
+        s.pinned = Some("sshd".into());
+        s.sync_selection();
+        assert_eq!(s.selected.as_deref(), Some("k2"), "第一次应当认 pinned");
+        assert!(s.pinned.is_none(), "认过之后必须清空，否则会一直劫持");
+
+        // 用户改成点 k1
+        s.selected = Some("k1".into());
+        s.user_picked = true;
+        s.sync_selection();
+        assert_eq!(
+            s.selected.as_deref(),
+            Some("k1"),
+            "用户的选择不能被翻回去"
+        );
+    }
+
+    /// 没有 pinned 时默认跟第一行；用户点过之后就不再自动跟。
+    #[test]
+    fn selection_follows_first_row_only_until_user_picks() {
+        let snap = snapshot(false);
+        let mut s = Sentinel::for_test(snap.clone());
+        s.sync_selection();
+        assert_eq!(s.selected.as_deref(), Some("k1"));
+
+        s.selected = Some("k2".into());
+        s.user_picked = true;
+        s.sync_selection();
+        assert_eq!(s.selected.as_deref(), Some("k2"));
     }
 
     /// 关进程必须点两次：第一次只上膛，3 秒内再点才开火；换个应用或超时都要重新上膛。
