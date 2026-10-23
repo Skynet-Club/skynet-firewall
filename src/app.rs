@@ -511,8 +511,8 @@ impl Sentinel {
         // 颜色跟着曲线走：上行蓝、下行绿，图标、数字、单位同一色，一眼对得上图。
         rate_line(&p, block, 0, "↑", cur_up, theme::ACCENT);
         rate_line(&p, block, 1, "↓", cur_down, theme::OK);
-        // 峰值没有方向，保持中性灰。
-        rate_line(&p, block, 2, "峰值", peak_down.max(peak_up), theme::FAINT);
+        // 峰值没有方向，保持中性灰。标签用「↑ ₚ」（向下标 peak），比两个汉字省宽度。
+        rate_line(&p, block, 2, "↑ ₚ", peak_down.max(peak_up), theme::FAINT);
 
         // 波形右边给读数块让位，两者水平不重叠，纵向可以共用高度。
         let chart = Rect::from_min_max(
@@ -1251,7 +1251,7 @@ mod tests {
     /// 最长的一行（标签 + 数字 + 单位）必须塞进块宽，否则会压到波形上。
     #[test]
     fn longest_rate_line_fits_the_block() {
-        let label = 21.0; // 「峰值」两个中文字
+        let label = 21.0; // 「↑ ₚ」按两字宽保守估
         let number = 6.0 * 6.3; // "999.99" 六位，10.5px 等宽约 6.3px/字符
         let need = label + number + SLOT_UNIT;
         assert!(

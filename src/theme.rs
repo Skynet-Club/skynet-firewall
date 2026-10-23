@@ -107,5 +107,25 @@ fn install_fonts(ctx: &Context) {
             .push(name);
         break;
     }
+    // 再补一张含下标/数学符号的拉丁字体垫底：Noto Sans CJK 里没有 U+209A(ₚ)
+    // 这类字符，不垫就会渲染成空方块（界面上看着像坏了）。
+    const LATIN_FALLBACK: &str = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf";
+    if let Ok(bytes) = std::fs::read(LATIN_FALLBACK) {
+        let name = "latin_fallback".to_owned();
+        fonts
+            .font_data
+            .insert(name.clone(), std::sync::Arc::new(FontData::from_owned(bytes)));
+        // push 到末尾 = 最后才回退到它，不会抢中文的字形。
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push(name.clone());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(name);
+    }
     ctx.set_fonts(fonts);
 }
