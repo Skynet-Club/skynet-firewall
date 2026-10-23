@@ -48,6 +48,15 @@ const MATRIX_DIM: Color32 = Color32::from_rgb(0x0c, 0x9a, 0x3a);
 const MATRIX_BG: Color32 = Color32::from_rgb(0x07, 0x10, 0x0a);
 const MATRIX_TAB_ON: Color32 = Color32::from_rgb(0x10, 0x2e, 0x1b);
 
+/// 列表的排序方式。Flow 是采集端给的顺序（按累计流量），也是默认。
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum SortBy {
+    #[default]
+    Flow,
+    Name,
+    Rate,
+}
+
 /// 终端里连接的排序依据：按上行还是按下行。
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum ConnSort {
@@ -99,6 +108,8 @@ pub struct Sentinel {
     link_hot: bool,
     /// 终端连接列表按哪个方向排（底栏那对箭头切换）
     conn_sort: ConnSort,
+    /// 列表按什么排序（点表头切换；Flow 是采集端给的顺序）
+    sort_by: SortBy,
     last_snap_ts: u64,
     /// 最近一次操作的结果，显示在底部，别让人猜「点下去到底成没成」。
     notice: Option<(String, Color32)>,
@@ -249,6 +260,7 @@ impl Sentinel {
             only_others: false,
             link_hot: false,
             conn_sort: ConnSort::default(),
+            sort_by: SortBy::default(),
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -276,6 +288,7 @@ impl Sentinel {
             only_others: false,
             link_hot: false,
             conn_sort: ConnSort::default(),
+            sort_by: SortBy::default(),
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -297,6 +310,8 @@ impl Sentinel {
         egui::CentralPanel::no_frame()
             .frame(Frame::NONE.fill(theme::BG))
             .show(ui, |ui| self.table(ui));
+        // 放在最后：这层拖拽把手要盖在内容之上才收得到边缘的按下
+        self.resize_edges(ui);
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 
@@ -353,6 +368,37 @@ impl Sentinel {
         if let Some(sel) = self.selected.clone() {
             if !self.snap.apps.iter().any(|a| a.key == sel) && !self.waves.contains_key(&sel) {
                 self.selected = self.snap.apps.first().map(|a| a.key.clone());
+            }
+        }
+    }
+
+    /// 无装饰窗口的边角拖拽。
+    ///
+    /// 关掉系统装饰后，能不能拖边缘改大小就取决于合成器了（mutter 一般还行，
+    /// 但不保证）。这里自己兜一层：只覆盖最外侧 5px，那圈本来就压不到任何控件。
+    fn resize_edges(&mut self, ui: &mut Ui) {
+        use egui::viewport::ResizeDirection as D;
+        let ctx = ui.ctx().clone();
+        let s = ui.max_rect();
+        const W: f32 = 5.0;
+        let spots = [
+            (Rect::from_min_max(pos2(s.left(), s.top()), pos2(s.left() + W, s.bottom() - W)), D::West),
+            (Rect::from_min_max(pos2(s.right() - W, s.top()), pos2(s.right(), s.bottom() - W)), D::East),
+            (Rect::from_min_max(pos2(s.left() + W, s.bottom() - W), pos2(s.right() - W, s.bottom())), D::South),
+            (Rect::from_min_max(pos2(s.left(), s.bottom() - W), pos2(s.left() + W, s.bottom())), D::SouthWest),
+            (Rect::from_min_max(pos2(s.right() - W, s.bottom() - W), pos2(s.right(), s.bottom())), D::SouthEast),
+        ];
+        for (i, (rect, dir)) in spots.into_iter().enumerate() {
+            let resp = ui.interact(rect, ui.id().with(("rsz", i)), Sense::drag());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(match dir {
+                    D::West | D::East => egui::CursorIcon::ResizeHorizontal,
+                    D::South => egui::CursorIcon::ResizeVertical,
+                    _ => egui::CursorIcon::ResizeNwSe,
+                });
+            }
+            if resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
             }
         }
     }
@@ -790,19 +836,22 @@ impl Sentinel {
         let wave_w = wave_width(ui.available_width());
         self.traffic_panel(ui);
         ui.add_space(6.0);
-        header_row(ui, wave_w);
+        if let Some(next) = header_row(ui, wave_w, self.sort_by) {
+            self.sort_by = next;
+        }
 
         let mut clicked_row: Option<String> = None;
 
         // 三个筛子：搜索词（名字/厂商/用户）、有流量、只看他人。
         // 过滤只影响显示，不影响采集与拦截状态。
         let q = self.query.trim().to_lowercase();
-        let visible: Vec<&AppNet> = self
+        let mut visible: Vec<&AppNet> = self
             .snap
             .apps
             .iter()
             .filter(|a| matches_filter(a, &q, self.only_active, self.only_others))
             .collect();
+        sort_apps(&mut visible, self.sort_by);
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1114,42 +1163,43 @@ impl Sentinel {
                     ConnTab::Udp => "  没有 udp 连接",
                 };
 
-                terminal_frame().show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("connterm")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if shown.is_empty() {
-                                ui.label(
-                                    RichText::new(empty_hint)
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(MATRIX_DIM),
-                                );
-                            }
-                            // 行数上限：详情卡是大列表的一角，不渲染上千行。
-                            const CAP: usize = 240;
-                            for c in shown.iter().take(CAP) {
-                                conn_row(ui, c, self.conn_sort);
-                            }
-                            if shown.len() > CAP {
-                                ui.label(
-                                    RichText::new("  …以下省略").monospace().size(10.5).color(MATRIX_DIM),
-                                );
-                            }
-                            if app.conn_list.len() < app.conns {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "  …另有 {} 条未列出",
-                                        app.conns - app.conn_list.len()
-                                    ))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(MATRIX_DIM),
-                                );
-                            }
-                        });
-                });
+                if shown.is_empty() {
+                    // 空的时候不需要滚动区，直接一行提示
+                    terminal_frame().show(ui, |ui| {
+                        ui.label(
+                            RichText::new(empty_hint)
+                                .monospace()
+                                .size(10.5)
+                                .color(MATRIX_DIM),
+                        );
+                    });
+                } else {
+                    terminal_frame().show(ui, |ui| {
+                        // show_rows 只渲染可见范围：浏览器这种几百条连接的应用，
+                        // 全量绘制的开销是每帧几千次文字绘制，虚拟化后只剩几十次。
+                        egui::ScrollArea::vertical()
+                            .id_salt("connterm")
+                            .auto_shrink([false, false])
+                            .show_rows(ui, 13.0, shown.len(), |ui, range| {
+                                for i in range {
+                                    if let Some(c) = shown.get(i) {
+                                        conn_row(ui, c, self.conn_sort);
+                                    }
+                                }
+                            });
+                    });
+                }
+                if app.conn_list.len() < app.conns {
+                    ui.label(
+                        RichText::new(format!(
+                            "另有 {} 条超出上限未采集",
+                            app.conns - app.conn_list.len()
+                        ))
+                        .monospace()
+                        .size(10.0)
+                        .color(MATRIX_DIM),
+                    );
+                }
             });
 
         // 闭包内只置标志，动作在这里做：避免在 UI 闭包里反复借 self。
@@ -1191,25 +1241,50 @@ impl eframe::App for Sentinel {
     }
 }
 
-fn header_row(ui: &mut Ui, wave_w: f32) {
+/// 画表头，返回被点中的排序列（没点返回 None）。
+///
+/// 只有「应用」和「带宽」两列可点：前者按名字排，后者按当前带宽排；
+/// 再点一次回到默认的累计流量顺序。
+fn header_row(ui: &mut Ui, wave_w: f32, sort: SortBy) -> Option<SortBy> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, theme::CHROME);
     let y = rect.center().y;
     let mut x = rect.left() + PAD_L;
-    for (label, w, right) in [
-        ("应用", C_NAME, false),
-        ("厂商", C_VENDOR, false),
-        ("用户", C_USER, false),
-        ("端口", C_PORT, false),
-        ("上行", C_UP, true),
-        ("下行", C_DOWN, true),
-        ("带宽", C_BW, true),
+    let mut clicked = None;
+
+    for (label, w, right, col) in [
+        ("应用", C_NAME, false, Some(SortBy::Name)),
+        ("厂商", C_VENDOR, false, None),
+        ("用户", C_USER, false, None),
+        ("端口", C_PORT, false, None),
+        ("上行", C_UP, true, None),
+        ("下行", C_DOWN, true, None),
+        ("带宽", C_BW, true, Some(SortBy::Rate)),
     ] {
-        let color = theme::FAINT;
+        let active = col.is_some() && col == Some(sort);
+        let color = if active { theme::TEXT } else { theme::FAINT };
         let align = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
         let px = if right { x + w - 6.0 } else { x };
         ui.painter()
             .text(pos2(px, y), align, label, FontId::proportional(10.5), color);
+
+        if let Some(target) = col {
+            // 可点列整段都是热区，不用瞄准文字
+            let hit = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
+            let resp = ui.interact(hit, ui.id().with(("head", label)), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                // 点已经在用的那一列 = 退回默认顺序
+                clicked = Some(if active { SortBy::Flow } else { target });
+            }
+            if active {
+                // 排序标记：名字升序画上三角，带宽降序画下三角
+                let mx = if right { px + 6.0 } else { px + w - 18.0 };
+                sort_mark(ui.painter(), mx, y, target == SortBy::Name, theme::TEXT);
+            }
+        }
         x += w;
     }
     let _ = wave_w;
@@ -1220,6 +1295,18 @@ fn header_row(ui: &mut Ui, wave_w: f32) {
         FontId::proportional(10.5),
         theme::FAINT,
     );
+    clicked
+}
+
+/// 表头上的小三角：指示这一列正在排序，以及升/降。
+fn sort_mark(p: &egui::Painter, x: f32, y: f32, ascending: bool, color: Color32) {
+    let s = 3.0;
+    let pts = if ascending {
+        vec![pos2(x, y + s), pos2(x + s, y - s), pos2(x + 2.0 * s, y + s)]
+    } else {
+        vec![pos2(x, y - s), pos2(x + s, y + s), pos2(x + 2.0 * s, y - s)]
+    };
+    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
 fn cell_text(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32, right: bool, size: f32) {
@@ -1504,6 +1591,18 @@ fn dir_chip(ui: &mut Ui, label: &str, selected: bool, color: Color32) -> bool {
     resp.on_hover_text("按这个方向排序").clicked()
 }
 
+/// 按当前排序方式整理可见行。
+/// Flow 不动——采集端已经按累计流量排好，那是稳定的默认顺序。
+fn sort_apps(list: &mut [&AppNet], by: SortBy) {
+    match by {
+        SortBy::Flow => {}
+        SortBy::Name => {
+            list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }
+        SortBy::Rate => list.sort_by(|a, b| b.bps().total_cmp(&a.bps())),
+    }
+}
+
 /// 一行是否通过筛选。q 已转小写；空 q 表示不按关键词筛。
 fn matches_filter(a: &AppNet, q: &str, only_active: bool, only_others: bool) -> bool {
     if only_active && a.bps() < 1.0 {
@@ -1785,6 +1884,36 @@ mod tests {
         assert!(matches!(kill_step(Some(&expired), "k1", now), KillStep::Arm(_)));
         // 上膛的是别的应用 → 不能替它开火
         assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
+    }
+
+    /// 点表头切换排序：名字升序 / 带宽降序，两种排法结果必须不同。
+    #[test]
+    fn sorting_by_name_and_rate_differ() {
+        use crate::model::AppNet;
+        // 名字靠前的那个反而慢，这样两种排法一定不同
+        let a = AppNet {
+            name: "curl".into(),
+            down_bps: 900.0,
+            ..Default::default()
+        };
+        let b = AppNet {
+            name: "Apache".into(),
+            down_bps: 10.0,
+            ..Default::default()
+        };
+
+        let mut by_name = vec![&a, &b];
+        sort_apps(&mut by_name, SortBy::Name);
+        assert_eq!(by_name[0].name, "Apache", "按名字排应大小写不敏感地升序");
+
+        let mut by_rate = vec![&a, &b];
+        sort_apps(&mut by_rate, SortBy::Rate);
+        assert_eq!(by_rate[0].name, "curl", "按带宽排应降序");
+
+        // Flow 不动采集端给的顺序
+        let mut by_flow = vec![&a, &b];
+        sort_apps(&mut by_flow, SortBy::Flow);
+        assert_eq!(by_flow[0].name, "curl");
     }
 
     /// 回归：选中的行被搜索筛掉后按回车，不能去拦那个看不见的应用。
