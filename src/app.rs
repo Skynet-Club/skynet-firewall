@@ -7,7 +7,7 @@ use crate::model::{AppNet, Cmd, Conn, Snapshot, human_bytes, human_rate};
 use crate::theme;
 use egui::{
     Align, Align2, Button, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
-    Stroke, Ui, pos2, vec2,
+    Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -58,12 +58,29 @@ pub struct Sentinel {
     sw_hits: Vec<(String, Rect)>,
     /// QA 用：固定选中某个应用名（不设就走「跟第一行」）。
     pinned: Option<String>,
+    /// 全机合计流量。跟每个应用各存一份不同：这里是所有应用求和，
+    /// 画成表头上方那条总览波形。
+    total: Wave,
 }
 
 #[derive(Default)]
 struct Wave {
     up: Vec<f64>,
     down: Vec<f64>,
+}
+
+/// 推一个采样点，滚出窗口的丢掉。每个应用和全机合计共用这一个口径。
+fn push_point(w: &mut Wave, up: f64, down: f64) {
+    w.up.push(up);
+    w.down.push(down);
+    if w.up.len() > WAVE_LEN {
+        let cut = w.up.len() - WAVE_LEN;
+        w.up.drain(..cut);
+    }
+    if w.down.len() > WAVE_LEN {
+        let cut = w.down.len() - WAVE_LEN;
+        w.down.drain(..cut);
+    }
 }
 
 struct Helper {
@@ -161,6 +178,7 @@ impl Sentinel {
             notice: None,
             user_picked: false,
             sw_hits: Vec::new(),
+            total: Wave::default(),
         }
     }
 
@@ -179,6 +197,7 @@ impl Sentinel {
             user_picked: false,
             sw_hits: Vec::new(),
             pinned: None,
+            total: Wave::default(),
         }
     }
 
@@ -257,7 +276,10 @@ impl Sentinel {
     }
 
     fn push_waves(&mut self, snap: &Snapshot) {
+        let (mut sum_up, mut sum_down) = (0.0_f64, 0.0_f64);
         for app in &snap.apps {
+            sum_up += app.up_bps;
+            sum_down += app.down_bps;
             let w = self.waves.entry(app.key.clone()).or_default();
             w.up.push(app.up_bps);
             w.down.push(app.down_bps);
@@ -270,6 +292,7 @@ impl Sentinel {
                 w.down.drain(..cut);
             }
         }
+        push_point(&mut self.total, sum_up, sum_down);
     }
 
     fn handle_keys(&mut self, ui: &mut Ui) {
@@ -439,9 +462,66 @@ impl Sentinel {
             });
     }
 
+    /// 表头上方的全机流量总览。高度正好三行列表，宽度与列表同宽——
+    /// 一眼看到「整机现在多忙、什么时候起过峰」，再往下看是哪个应用干的。
+    fn traffic_panel(&mut self, ui: &mut Ui) {
+        let width = ui.available_width();
+        let height = ROW_H * 3.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let p = ui.painter().clone();
+
+        p.rect_filled(rect, 0.0, Color32::from_rgb(0x1b, 0x1b, 0x1b));
+        p.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0, theme::SEP),
+            StrokeKind::Inside,
+        );
+
+        let cur_up = self.total.up.last().copied().unwrap_or(0.0);
+        let cur_down = self.total.down.last().copied().unwrap_or(0.0);
+        let peak_down = self.total.down.iter().copied().fold(0.0_f64, f64::max);
+        let peak_up = self.total.up.iter().copied().fold(0.0_f64, f64::max);
+        let (uv, uu) = human_rate(cur_up);
+        let (dv, du) = human_rate(cur_down);
+        let (pv, pu) = human_rate(peak_down.max(peak_up));
+
+        p.text(
+            pos2(rect.left() + 10.0, rect.top() + 12.0),
+            Align2::LEFT_CENTER,
+            "全机流量 · 近 1 分钟",
+            FontId::proportional(10.5),
+            theme::FAINT,
+        );
+        p.text(
+            pos2(rect.right() - 10.0, rect.top() + 12.0),
+            Align2::RIGHT_CENTER,
+            format!("↑ {uv} {uu}   ↓ {dv} {du}   峰值 {pv} {pu}"),
+            FontId::monospace(10.5),
+            theme::DIM,
+        );
+
+        let chart = Rect::from_min_max(
+            pos2(rect.left() + 10.0, rect.top() + 22.0),
+            pos2(rect.right() - 10.0, rect.bottom() - 8.0),
+        );
+        if self.total.up.len() < 10 {
+            p.text(
+                pos2(chart.left(), chart.center().y),
+                Align2::LEFT_CENTER,
+                "采集中…",
+                FontId::proportional(10.0),
+                theme::SEP,
+            );
+        }
+        traffic_chart(&p, chart, &self.total.up, &self.total.down);
+    }
+
     fn table(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let wave_w = wave_width(ui.available_width());
+        self.traffic_panel(ui);
+        ui.add_space(6.0);
         header_row(ui, wave_w);
 
         let mut action: Option<AppNet> = None;
@@ -850,15 +930,60 @@ fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64]) {
     }
 }
 
-fn ports_text(app: &AppNet) -> String {
-    if app.listen_ports.is_empty() {
-        "—".into()
-    } else {
-        let mut s: Vec<String> = app.listen_ports.iter().take(2).map(|p| p.to_string()).collect();
-        if app.listen_ports.len() > 2 {
-            s.push("…".into());
+/// 总览波形：两条线叠画（上行蓝、下行绿）+ 三道淡网格。
+///
+/// 归一化用窗口内峰值，不写绝对刻度：这是「波动记录仪」，看的是形状和相对高低；
+/// 绝对数在上面一行用等宽字写着，两边各司其职。
+fn traffic_chart(p: &egui::Painter, rect: Rect, up: &[f64], down: &[f64]) {
+    for f in [0.25, 0.5, 0.75] {
+        let y = rect.bottom() - rect.height() * f;
+        p.line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(1.0, theme::SEP.gamma_multiply(0.45)),
+        );
+    }
+    p.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, theme::SEP),
+    );
+
+    let max = up
+        .iter()
+        .chain(down.iter())
+        .fold(1024.0_f64, |a, b| a.max(*b));
+    let step = rect.width() / (WAVE_LEN - 1) as f32;
+
+    for (vals, color) in [(up, theme::ACCENT), (down, theme::OK)] {
+        let n = vals.len();
+        if n < 2 {
+            continue;
         }
-        s.join(" ")
+        let x0 = rect.right() - (n - 1) as f32 * step;
+        let mut prev: Option<Pos2> = None;
+        for (i, v) in vals.iter().enumerate() {
+            let h = ((v / max).clamp(0.0, 1.0) as f32) * rect.height();
+            let pt = pos2(x0 + i as f32 * step, rect.bottom() - h);
+            if let Some(q) = prev {
+                p.line_segment([q, pt], Stroke::new(1.4, color));
+            }
+            prev = Some(pt);
+        }
+    }
+}
+
+/// 只显示第一个端口，其余折成 +N。
+/// 之前是「5672 25…」，那个 25 看起来像端口 25——省略号截断在数字列里会骗人。
+fn ports_text(app: &AppNet) -> String {
+    match app.listen_ports.first() {
+        None => "—".into(),
+        Some(first) => {
+            let rest = app.listen_ports.len() - 1;
+            if rest == 0 {
+                first.to_string()
+            } else {
+                format!("{first} +{rest}")
+            }
+        }
     }
 }
 
@@ -1055,6 +1180,44 @@ mod tests {
         );
         assert!(la.is_ascii() && lb.is_ascii(), "必须全 ASCII");
         assert!(lb.contains("CLOSEW"));
+    }
+
+    /// 总览波形取的是全机合计，不是某一个应用。
+    #[test]
+    fn total_wave_sums_every_app() {
+        let snap = snapshot(false); // k1: up 100 / down 200, k2: 全 0
+        let mut s = Sentinel::for_test(snap.clone());
+        s.push_waves(&snap);
+        assert_eq!(s.total.up.last(), Some(&100.0));
+        assert_eq!(s.total.down.last(), Some(&200.0));
+        // 单个应用的波形也要各存一份
+        assert!(s.waves.contains_key("k1"));
+        assert!(s.waves.contains_key("k2"));
+    }
+
+    /// 多端口只显示第一个 + 计数，不能出现「5672 25…」这种看起来像端口 25 的东西。
+    #[test]
+    fn ports_text_folds_the_rest() {
+        use crate::model::AppNet;
+        let mut a = AppNet::default();
+        assert_eq!(ports_text(&a), "—");
+        a.listen_ports = vec![5672];
+        assert_eq!(ports_text(&a), "5672");
+        a.listen_ports = vec![5672, 25672, 1883];
+        assert_eq!(ports_text(&a), "5672 +2");
+    }
+
+    /// 波形窗口只留 60 点，推满之后不会无限长。
+    #[test]
+    fn wave_window_is_capped() {
+        let mut w = Wave::default();
+        for i in 0..(WAVE_LEN + 25) {
+            push_point(&mut w, i as f64, 0.0);
+        }
+        assert_eq!(w.up.len(), WAVE_LEN);
+        assert_eq!(w.down.len(), WAVE_LEN);
+        // 留下的是最新的点
+        assert_eq!(w.up.last(), Some(&((WAVE_LEN + 24) as f64)));
     }
 
     /// 两个分组头必须右端齐，否则终端里看着像没对齐。
