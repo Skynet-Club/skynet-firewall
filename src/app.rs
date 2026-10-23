@@ -22,7 +22,8 @@ const WAVE_LEN: usize = 60;
 /// 这样数值从 9 B/s 涨到 900 MB/s 也不会有任何一列位移。
 const C_NAME: f32 = 168.0;
 const C_VENDOR: f32 = 108.0;
-const C_USER: f32 = 72.0;
+/// 84 才放得下「memcached」这类长用户名；72 会截成「memcache」，少个字母比截断更误导。
+const C_USER: f32 = 84.0;
 const C_PORT: f32 = 72.0;
 const C_UP: f32 = 76.0;
 const C_DOWN: f32 = 76.0;
@@ -33,8 +34,11 @@ const ROW_H: f32 = 32.0;
 
 // 总览右端的读数块：竖排三行，宽高都写死。
 // 宽度固定 = 图标那一列和数值右端都不会随数字位数移动；高度固定 = 三行永远在同一处。
-const RATE_BLOCK_W: f32 = 104.0;
-const RATE_LINE_H: f32 = 13.0;
+/// 92 = 图标列 21（「峰值」两字）+ 最长数值 38 + 单位区 30，再留 3px 缝。
+/// 宽一多，图标和数字之间就空出一大截——这才是「icon 太靠左」的根源。
+const RATE_BLOCK_W: f32 = 92.0;
+/// 行距。13 时三行挤成一块，26 让每行都有呼吸。
+const RATE_LINE_H: f32 = 26.0;
 /// 单位区固定宽度：B/s 与 MB/s 都占这么宽，换单位时数字不会被推走。
 const SLOT_UNIT: f32 = 30.0;
 
