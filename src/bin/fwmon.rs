@@ -7,7 +7,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 720.0])
             .with_min_inner_size([980.0, 520.0])
-            .with_title("天网哨兵 · Skynet.Club"),
+            .with_title("天网哨兵 · Skynet.Club")
+            // 自己画标题栏：只有这样才能把外链图标放进标题那一行。
+            // 代价是拖动、最小化/最大化/关闭都得自己实现（见 app::title_bar）。
+            .with_decorations(false),
         ..Default::default()
     };
     eframe::run_native(

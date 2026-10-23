@@ -274,6 +274,7 @@ impl Sentinel {
         self.pump(&ctx);
         self.try_reconnect();
         self.handle_keys(ui);
+        self.title_bar(ui);
         self.top_bar(ui);
         self.bottom_bar(ui);
         self.detail(ui);
@@ -486,6 +487,67 @@ impl Sentinel {
         }
     }
 
+    /// 自绘标题栏：标题 + 官网外链 + 窗口按钮，整条空白处可拖动。
+    ///
+    /// 关掉了系统装饰才有这一条——只有自绘才能把外链图标放进标题行。
+    fn title_bar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("titlebar")
+            .exact_size(34.0)
+            .frame(
+                Frame::NONE
+                    .fill(theme::CHROME)
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .stroke(Stroke::new(1.0, theme::SEP)),
+            )
+            .show(ui, |ui| {
+                let full = ui.available_rect_before_wrap();
+                // 先注册拖动区（底层），再放控件（上层）——反过来的话按钮点不动。
+                let drag = ui.interact(
+                    full,
+                    ui.id().with("titlebar_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                }
+
+                ui.horizontal_centered(|ui| {
+                    ui.label(RichText::new("天网哨兵").size(12.5).color(theme::TEXT));
+                    ui.label(
+                        RichText::new("· Skynet.Club")
+                            .size(10.5)
+                            .color(theme::FAINT),
+                    );
+                    if link_icon(ui) {
+                        crate::platform::open_url("https://skynet.club");
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if win_button(ui, WinBtn::Close) {
+                            // 关窗口前先把规则摘掉，绝不给系统留一张拦人的表
+                            if let Some(h) = self.helper.as_mut() {
+                                let _ = h.send(&Cmd::Release);
+                                let _ = h.send(&Cmd::Quit);
+                            }
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if win_button(ui, WinBtn::Max) {
+                            let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                        }
+                        if win_button(ui, WinBtn::Min) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                    });
+                });
+            });
+    }
+
     fn top_bar(&mut self, ui: &mut Ui) {
         egui::Panel::top("bar")
             .exact_size(46.0)
@@ -497,21 +559,6 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("天网哨兵")
-                            .size(14.0)
-                            .color(theme::TEXT),
-                    );
-                    ui.label(
-                        RichText::new("· Skynet.Club")
-                            .size(11.0)
-                            .color(theme::FAINT),
-                    );
-                    // 外链图标：手绘，不依赖任何字形（缺口字体里 ↗ 这类符号常常是空框）
-                    if link_icon(ui) {
-                        crate::platform::open_url("https://skynet.club");
-                    }
-                    ui.add_space(10.0);
                     ui.label(
                         RichText::new(format!("{} 个应用联网", self.snap.apps.len()))
                             .size(11.0)
@@ -1298,26 +1345,72 @@ fn kill_step(armed: Option<&(String, std::time::Instant)>, key: &str, now: std::
     }
 }
 
+/// 标题栏右侧的窗口按钮。手绘，不依赖字体。
+#[derive(Clone, Copy, PartialEq)]
+enum WinBtn {
+    Min,
+    Max,
+    Close,
+}
+
+fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+    let bg = if resp.hovered() {
+        if kind == WinBtn::Close {
+            Color32::from_rgb(0xc0, 0x3a, 0x3a)
+        } else {
+            theme::ROW_HOVER
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
+    let p = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        p.rect_filled(rect, CornerRadius::same(2), bg);
+    }
+    let c = if resp.hovered() { theme::TEXT } else { theme::DIM };
+    let stroke = Stroke::new(1.2, c);
+    let r = rect.shrink(9.0);
+    match kind {
+        WinBtn::Min => {
+            p.line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], stroke);
+        }
+        WinBtn::Max => {
+            p.rect_stroke(r, CornerRadius::same(0), stroke, StrokeKind::Inside);
+        }
+        WinBtn::Close => {
+            p.line_segment([r.left_top(), r.right_bottom()], stroke);
+            p.line_segment([r.right_top(), r.left_bottom()], stroke);
+        }
+    }
+    resp.clicked()
+}
+
 /// 手绘的外链图标：一个方框 + 一支指到框外的箭头。
 /// 不用 `↗` 之类字符——CJK 字体里这些符号宽度和字形都不稳，容易变成空框。
 /// 返回是否被点。
 fn link_icon(ui: &mut Ui) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
-    let c = if resp.hovered() { theme::TEXT } else { theme::FAINT };
-    let stroke = Stroke::new(1.2, c);
+    // 20px、线宽 1.4、颜色用 DIM：16px + FAINT 在深色顶栏上几乎是不可见的。
+    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+    let c = if resp.hovered() { theme::TEXT } else { theme::DIM };
+    let stroke = Stroke::new(1.4, c);
     let p = ui.painter();
-    // 框：右下留出箭头的缺口
+    // 悬停时给一块底：不然图标太素，用户不知道该往哪点
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(2), theme::FIELD);
+    }
+    // 方框：左下角那个「窗口」，右上角留出来给箭头
     let box_rect = Rect::from_min_max(
-        pos2(rect.left() + 2.0, rect.top() + 6.0),
-        pos2(rect.right() - 6.0, rect.bottom() - 2.0),
+        pos2(rect.left() + 2.0, rect.top() + 7.0),
+        pos2(rect.right() - 7.0, rect.bottom() - 2.0),
     );
     p.rect_stroke(box_rect, CornerRadius::same(1), stroke, StrokeKind::Inside);
-    // 箭头：从左下到右上，带两撇箭头头部
-    let tail = pos2(box_rect.center().x, box_rect.center().y);
+    // 箭头：从框心穿出去，带两撇箭头头部
+    let tail = pos2(box_rect.center().x - 1.0, box_rect.center().y + 1.0);
     let head = pos2(rect.right() - 2.0, rect.top() + 2.0);
     p.line_segment([tail, head], stroke);
-    p.line_segment([head, pos2(head.x - 4.5, head.y)], stroke);
-    p.line_segment([head, pos2(head.x, head.y + 4.5)], stroke);
+    p.line_segment([head, pos2(head.x - 5.5, head.y)], stroke);
+    p.line_segment([head, pos2(head.x, head.y + 5.5)], stroke);
     resp.on_hover_text("打开 skynet.club").clicked()
 }
 
