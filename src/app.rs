@@ -1112,7 +1112,7 @@ impl Sentinel {
                             // 行数上限：详情卡是大列表的一角，不渲染上千行。
                             const CAP: usize = 240;
                             for c in shown.iter().take(CAP) {
-                                conn_row(ui, c);
+                                conn_row(ui, c, self.conn_sort);
                             }
                             if shown.len() > CAP {
                                 ui.label(
@@ -1447,25 +1447,41 @@ fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
     resp.clicked()
 }
 
-/// 底栏的方向「灯泡」：有该方向的流量就点亮，没有就压暗到 35%。
-/// 底色表示当前终端按这个方向排序。返回是否被点。
+/// 底栏的方向指示：一个小绿灯 + 文字，纯文字可点，没有按钮的框和底色。
+///
+/// 灯：该方向有流量时是亮的绿，没流量时压到 25%——数据一来一回，灯自然在闪。
+/// 文字：当前终端按这个方向排时满亮，否则淡一档。
 fn dir_chip(ui: &mut Ui, label: &str, has_data: bool, selected: bool, color: Color32) -> bool {
-    let fg = if has_data {
-        color
+    let (rect, resp) = ui.allocate_exact_size(vec2(62.0, 16.0), Sense::click());
+    let p = ui.painter();
+    let cy = rect.center().y;
+    // 灯
+    let lamp = if has_data {
+        theme::OK
     } else {
-        color.gamma_multiply(0.35)
+        theme::OK.gamma_multiply(0.25)
     };
-    let fill = if selected {
-        theme::FIELD
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.add(
-        Button::new(RichText::new(label).size(10.5).color(fg))
-            .fill(fill)
-            .min_size(vec2(56.0, 18.0)),
-    )
-    .clicked()
+    p.circle_filled(pos2(rect.left() + 3.0, cy), 2.6, lamp);
+    // 文字
+    let fg = if selected { color } else { color.gamma_multiply(0.55) };
+    p.text(
+        pos2(rect.left() + 10.0, cy),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(10.5),
+        fg,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.text(
+            pos2(rect.left() + 10.0, cy),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(10.5),
+            color,
+        );
+    }
+    resp.on_hover_text("按这个方向排序").clicked()
 }
 
 /// 一行是否通过筛选。q 已转小写；空 q 表示不按关键词筛。
@@ -1548,17 +1564,24 @@ fn peer_text(peer: &str, max: usize) -> String {
 }
 
 /// 画一行连接：四段各自定位、各自上色，形成终端里那种分栏。
-fn conn_row(ui: &mut Ui, c: &Conn) {
+///
+/// 颜色跟着终端当前的方向走：按下行排时是 Matrix 绿，按上行排时是波形的蓝。
+/// 这样「看下载」和「看上传」两种视角不只是顺序不同，整块终端的色调也跟着变。
+fn conn_row(ui: &mut Ui, c: &Conn, sort: ConnSort) {
+    let (main, dim) = match sort {
+        ConnSort::Up => (theme::ACCENT, theme::ACCENT.gamma_multiply(0.55)),
+        ConnSort::Down => (MATRIX, MATRIX_DIM),
+    };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 13.0), Sense::hover());
     let p = ui.painter();
     let cy = rect.center().y;
     let x = rect.left();
     let (port, peer, state) = conn_parts(c);
     let mono = FontId::monospace(10.5);
-    p.text(pos2(x + 34.0, cy), Align2::RIGHT_CENTER, port, mono.clone(), MATRIX);
-    p.text(pos2(x + 38.0, cy), Align2::LEFT_CENTER, "->", mono.clone(), MATRIX_DIM);
-    p.text(pos2(x + 62.0, cy), Align2::LEFT_CENTER, peer, mono.clone(), MATRIX);
-    p.text(pos2(x + 196.0, cy), Align2::LEFT_CENTER, state, mono, MATRIX_DIM);
+    p.text(pos2(x + 34.0, cy), Align2::RIGHT_CENTER, port, mono.clone(), main);
+    p.text(pos2(x + 38.0, cy), Align2::LEFT_CENTER, "->", mono.clone(), dim);
+    p.text(pos2(x + 62.0, cy), Align2::LEFT_CENTER, peer, mono.clone(), main);
+    p.text(pos2(x + 196.0, cy), Align2::LEFT_CENTER, state, mono, dim);
 }
 
 /// 分组头补到固定宽度，右端对齐——否则 tcp 组和 udp 组的横线收在两种位置。
