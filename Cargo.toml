@@ -1,0 +1,24 @@
+[package]
+name = "skynet-firewall"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "天网哨兵 — 联网进程观测与按应用拦截"
+
+[lib]
+name = "fwcore"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fwmon"
+path = "src/bin/fwmon.rs"
+
+[[bin]]
+name = "fwhelper"
+path = "src/bin/fwhelper.rs"
+
+[dependencies]
+eframe = "0.36"
+egui = "0.36"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

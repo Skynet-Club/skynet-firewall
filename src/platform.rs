@@ -1,0 +1,147 @@
+//! 平台边界。界面与 helper 只依赖 `Backend`，换平台是实现换一个 impl。
+//!
+//! # 三平台落点（这不是设想，是各自唯一可行的路）
+//!
+//! | | 观测 | 按应用拦截 |
+//! |---|---|---|
+//! | Linux（已实现） | `ss -anie` + `/proc/<pid>/fd` 反查 inode | 自建 cgroup + nftables `socket cgroupv2` |
+//! | Windows | `GetExtendedTcpTable` / `GetExtendedUdpTable`（含 pid）、`GetPerTcpConnectionEStats` 取字节 | WFP：按 `FwpmFilterAdd` 的 app-id（进程路径）挡住；简易版可用 `netsh advfirewall` 的 `program=` 规则，但只能整程序、不能按用户 |
+//! | macOS | `proc_pidinfo` + `sysctl net.inet.tcp.pcblist_n` 取连接与字节，`libproc` 拿进程路径 | 只能走 Network Extension（`NEFilterDataProvider`，需开发者签名 + 系统扩展授权）；`pf` 不支持按进程，按 uid 可以但不合需求 |
+//!
+//! 结论先说：**Linux 能做成按进程的开关，Windows 能做，macOS 要签名和系统扩展授权，
+//! 不是纯代码问题**。所以界面与拦截之间必须隔这一层，别把 Linux 的做法写进界面。
+
+use crate::model::{Conn, Snapshot};
+
+pub trait Backend {
+    fn snapshot(&mut self, my_uid: u32) -> Snapshot;
+    fn is_privileged(&self) -> bool;
+    fn block(&mut self, key: &str, pids: &[i32], conns: &[Conn]) -> Result<(), String>;
+    fn unblock(&mut self, key: &str) -> Result<(), String>;
+    fn release(&mut self) -> Result<(), String>;
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use super::Backend;
+    use crate::guard::Guard;
+    use crate::model::{Conn, Snapshot};
+    use crate::sample::Sampler;
+
+    pub struct LinuxBackend {
+        sampler: Sampler,
+        guard: Guard,
+    }
+
+    impl LinuxBackend {
+        pub fn new() -> Self {
+            Self {
+                sampler: Sampler::new(),
+                guard: Guard::new(),
+            }
+        }
+    }
+
+    impl Default for LinuxBackend {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Backend for LinuxBackend {
+        fn snapshot(&mut self, my_uid: u32) -> Snapshot {
+            let mut snap = self.sampler.snapshot(my_uid);
+            for key in self.guard.blocked_keys() {
+                if let Some(a) = snap.apps.iter().find(|a| a.key == key) {
+                    // 进程重启后是新 pid，不在受控 cgroup 里，规则对它不生效。
+                    // 每轮把它拉回去，阻断才算「一直成立」。
+                    let pids = a.pids.clone();
+                    self.guard.enforce(&key, &pids);
+                }
+                if let Some(a) = snap.apps.iter_mut().find(|a| a.key == key) {
+                    a.blocked = true;
+                }
+            }
+            snap
+        }
+
+        fn is_privileged(&self) -> bool {
+            self.sampler.is_privileged()
+        }
+
+        fn block(&mut self, key: &str, pids: &[i32], conns: &[Conn]) -> Result<(), String> {
+            // 顺序不能反：先上规则把新连接挡住，再断既有的。反过来的话，
+            // 断开的一瞬间应用重连会成功，用户会看到「点了阻断还在传」。
+            self.guard.block(key, pids)?;
+            self.sampler.set_blocked(key, true);
+            self.guard.kill_established(conns);
+            Ok(())
+        }
+
+        fn unblock(&mut self, key: &str) -> Result<(), String> {
+            self.guard.unblock(key)?;
+            self.sampler.set_blocked(key, false);
+            Ok(())
+        }
+
+        fn release(&mut self) -> Result<(), String> {
+            self.guard.release()
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub mod unsupported {
+    //! 别的平台先占位：界面能起来，但采集为空并明确说明，不假装有数据。
+    use super::Backend;
+    use crate::model::{Conn, Snapshot};
+
+    pub struct UnsupportedBackend;
+
+    impl Backend for UnsupportedBackend {
+        fn snapshot(&mut self, _my_uid: u32) -> Snapshot {
+            Snapshot {
+                ts: crate::model::now_unix(),
+                privileged: false,
+                apps: Vec::new(),
+                error: Some("当前平台还没实现采集后端，见 platform.rs 的三平台落点".into()),
+                notice: None,
+            }
+        }
+        fn is_privileged(&self) -> bool {
+            false
+        }
+        fn block(&mut self, _key: &str, _pids: &[i32], _conns: &[Conn]) -> Result<(), String> {
+            Err("当前平台还没实现拦截后端".into())
+        }
+        fn unblock(&mut self, _key: &str) -> Result<(), String> {
+            Err("当前平台还没实现拦截后端".into())
+        }
+        fn release(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn backend() -> impl Backend {
+    linux::LinuxBackend::new()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn backend() -> impl Backend {
+    unsupported::UnsupportedBackend
+}
+
+/// 当前进程的 uid。helper 是 root 跑的，所以要靠参数/SESSION 变量知道「谁在看着屏幕」。
+pub fn current_uid() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(1).map(|s| s.to_string()))
+        })
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}

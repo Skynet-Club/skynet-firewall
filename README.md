@@ -1,0 +1,95 @@
+# 天网哨兵（fwmon）
+
+看住这台机器上所有联网的进程，并且能手起刀落把某个应用的网断掉。
+
+- 谁在联网：应用名、厂商、**哪个用户**开的、占哪个端口、上下行速率、带宽
+- 每分钟的心电波形：每个应用一条，看得出谁在喘
+- 一键阻断：按进程，不按端口、不按 IP——同一个终端里跑别的程序不受牵连
+
+视觉与「天网机库」同一套 token（`src/theme.rs` 直接沿用）。
+
+## 为什么是两个进程
+
+    fwmon      界面，跑你自己的身份
+      │  stdin/stdout 走 NDJSON，一秒一份快照
+      ▼
+    fwhelper   采集 + 拦截，跑 root（pkexec 拉起）
+
+三个硬事实决定了这个形状，不是设计癖好：
+
+1. **别人的进程只有 root 看得见**。`/proc/<pid>/fd` 非 root 读不到，所以「别的用户名开的进程」在没授权时连名字都拿不到（连接本身仍列得出，会显示「需要授权才能识别」）。
+2. **Wayland 下 root 起不了界面**。root 连不上用户的 wayland socket，所以界面必须留在用户身份。
+3. **改防火墙本来就要特权**。与其整程序提权，不如只给采集器。
+
+## 每一列从哪来
+
+| 列 | 来源 |
+|---|---|
+| 应用 | `/proc/<pid>/exe` + `comm`（同一程序多开按「exe + uid」归并） |
+| 厂商 | 常见应用映射表 → `dpkg -S` 反查包 → 安装形态兜底（snap / flatpak / /opt / 本地） |
+| 用户 | 连接的 socket uid → `/etc/passwd`；非当前用户带黄点 |
+| 端口 | `ss` 里的 LISTEN 端口 |
+| 上行/下行 | `ss -tanie` 的 `bytes_acked` / `bytes_received`，两次采样差分 |
+| 带宽 | 上下行之和 |
+| 波形 | 每应用 60 个采样点（一秒一个），手绘折线 |
+
+累计量按应用跨连接累加：下载结束、连接关闭也不归零，所以行序不会跳
+（排序键用的是累计流量，单调递增）。
+
+## 阻断是怎么做的
+
+Linux 上没有「按 pid 匹配」的防火墙匹配项（iptables 的 `--pid-owner` 早被移除），
+唯一稳的路子是 **cgroup + nftables 的 `socket cgroupv2`**：
+
+1. 把目标进程搬进 `/sys/fs/cgroup/fwmon/<hash>/`
+2. 在自建表 `inet fwmon` 里加一条：`socket cgroupv2 level 2 "fwmon/<hash>" drop`
+3. **再**按五元组掐掉它已经建立的连接（`ss -K`）
+
+第 3 步不能省：`socket cgroupv2` 看的是 socket **创建时**绑定的 cgroup，
+进程搬进去之前建立的长连接不受新规则约束——实测过，规则已在、老连接还在满速跑。
+
+纪律（写在 `guard.rs` 顶部）：只碰自建表、策略恒为 `accept`、每个人搬动前记下原
+cgroup 路径并落盘、helper 一死就摘表。手工收拾残局：
+
+    sudo fwhelper --release
+
+## 已知限制
+
+- **UDP 没有速率**。内核不给 UDP socket 记累计字节，只显示连接、速率记 0。
+  QUIC/HTTP3 走的也是 UDP，所以那部分流量在这一版里看不见。
+- **需要授权才完整**。不给 root 时只看得到自己用户的进程。
+- **不是全流量防火墙**。它是「按应用看和拦」，不做入站规则、不做端口转发。
+
+## 三平台
+
+Linux 已实现。Windows 走 `GetExtendedTcpTable` + WFP（按进程路径的 app-id 过滤）；
+macOS 观测靠 `libproc`/`pcblist`，拦截只能走 Network Extension（要签名 + 系统扩展授权）。
+落点写在 `src/platform.rs` 顶部，界面只依赖 `Backend` trait。
+
+## 构建与运行
+
+    cargo build --release
+    ./target/release/fwmon          # 界面（未授权，只看自己）
+    # 界面上点「授权查看全部」会用 pkexec 拉起采集器
+
+运维 / 排障子命令：
+
+    fwhelper --once            # 打一份快照就退出
+    fwhelper --dump-raw        # 打印 ss 解析结果，跟 ss 原文对账
+    fwhelper --release         # 摘表 + 把进程搬回原 cgroup
+
+QA 旋钮（截图核对用，不设就是正常行为）：
+
+    FWMON_ELEVATE=1 fwmon      # 启动就直接 pkexec 起 root 采集器
+    FWMON_SELECT=curl fwmon    # 启动就选中名为 curl 的应用
+    env -u WAYLAND_DISPLAY fwmon   # 强制 X11 窗口（Wayland 下截图工具看不到原生窗口）
+
+## 验证过什么
+
+- 连接数与 `ss -tanie`/`-uanie` 逐条一致（329 = 315−表头 + 16−表头）
+- 限速下载时速率与 `curl` 自报吻合，累计量与 `ss` 直读误差 <2%
+- 加规则后探测进程 8 次全 fail，删规则后 5 次全 ok，进程迁回、cgroup 目录清空
+- 界面里阻断 curl：既有连接被掐断（3 秒内从 1 MB/s 降到 56 字节重传探测），
+  应用留在列表里可解除，解除后新连接 HTTP 200
+- `cargo test` 15 项：解析、厂商归类、cgroup 命名、nft 脚本只 drop 自己那一条、
+  点开关的完整点击路径、回车与点击同源、定宽列不重叠

@@ -1,0 +1,138 @@
+//! 采集端与界面之间流动的数据。全部跨平台，不含任何 Linux 专有字段。
+
+use serde::{Deserialize, Serialize};
+
+/// 一条网络连接。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Conn {
+    pub proto: String,
+    pub local_port: u16,
+    pub peer: String,
+    pub state: String,
+    pub listen: bool,
+    pub up_bps: f64,
+    pub down_bps: f64,
+}
+
+/// 一个应用（按可执行文件 + 用户归并，多进程算同一个应用）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AppNet {
+    /// 稳定标识：exe 路径 + uid。开关状态按它记。
+    pub key: String,
+    pub name: String,
+    pub exe: String,
+    pub vendor: String,
+    pub uid: u32,
+    pub user: String,
+    /// 是否当前用户开的。false = 别的用户/系统服务。
+    pub mine: bool,
+    pub pids: Vec<i32>,
+    pub conns: usize,
+    pub listen_ports: Vec<u16>,
+    pub up_bps: f64,
+    pub down_bps: f64,
+    pub total_up: u64,
+    pub total_down: u64,
+    pub blocked: bool,
+    /// 详情面板用，最多前 30 条。
+    pub conn_list: Vec<Conn>,
+}
+
+impl AppNet {
+    pub fn bps(&self) -> f64 {
+        self.up_bps + self.down_bps
+    }
+}
+
+/// helper 每秒发一份。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub ts: u64,
+    /// 采集器是否拿到了特权（false 时只看得见自己用户的进程）。
+    pub privileged: bool,
+    pub apps: Vec<AppNet>,
+    /// 采集出错时告诉界面上的人，而不是静默显示 0。
+    pub error: Option<String>,
+    /// 最近一次拦截操作的结果（成功也报一句）。helper 是 root，
+    /// 它失败的原因界面看不到，必须走这条通道回传，否则用户点了没反应。
+    pub notice: Option<String>,
+}
+
+/// 界面 → helper 的命令。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Cmd {
+    /// 阻断该应用的所有出站流量。
+    Block { key: String },
+    /// 解除阻断。
+    Unblock { key: String },
+    /// 停掉整张拦截表、把所有进程迁回原 cgroup。GUI 关闭或总闸关掉时发。
+    Release,
+    /// 退出。
+    Quit,
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 人读的速率。数值与单位分开返回，界面按定宽列排版，避免数字变长时列跳动。
+/// 人读速率。按 1000 进位（不按 1024）：1020 KB/s 会显示成 1.02 MB/s，
+/// 少一位数字就不会撑破定宽列。
+pub fn human_rate(bps: f64) -> (String, &'static str) {
+    const K: f64 = 1000.0;
+    if bps < K {
+        (format!("{bps:.0}"), "B/s")
+    } else if bps < K * K {
+        (format!("{:.1}", bps / K), "KB/s")
+    } else if bps < K * K * K {
+        (format!("{:.2}", bps / (K * K)), "MB/s")
+    } else {
+        (format!("{:.2}", bps / (K * K * K)), "GB/s")
+    }
+}
+
+pub fn human_bytes(b: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{v:.0} {}", U[i])
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_switches_unit_at_1000() {
+        assert_eq!(human_rate(999.0).1, "B/s");
+        assert_eq!(human_rate(1000.0).1, "KB/s");
+        assert_eq!(human_rate(1_000_000.0).1, "MB/s");
+        // 最长的字符串也不能超出一列："999.99 MB/s" 11 字符
+        let (v, u) = human_rate(999_990_000.0);
+        assert!(format!("{v} {u}").chars().count() <= 11);
+    }
+
+    #[test]
+    fn cmd_roundtrips_as_tagged_json() {
+        let s = serde_json::to_string(&Cmd::Block { key: "k".into() }).unwrap();
+        assert_eq!(s, r#"{"type":"block","key":"k"}"#);
+        match serde_json::from_str::<Cmd>(&s).unwrap() {
+            Cmd::Block { key } => assert_eq!(key, "k"),
+            _ => panic!("wrong variant"),
+        }
+        let s = serde_json::to_string(&Cmd::Release).unwrap();
+        assert_eq!(s, r#"{"type":"release"}"#);
+    }
+}

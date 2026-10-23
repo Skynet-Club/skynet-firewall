@@ -1,0 +1,963 @@
+//! 界面：联网进程的实时表 + 每个应用的心电波形 + 拦截开关。
+//!
+//! 排版纪律（跟机库一致）：所有列定宽、数字右对齐、等宽字体。数值从 9 B/s 涨到
+//! 900 MB/s 时列不能动——否则整张表每秒都在抖，看着累还容易点错。
+
+use crate::model::{AppNet, Cmd, Snapshot, human_bytes, human_rate};
+use crate::theme;
+use egui::{
+    Align, Align2, Button, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
+    Stroke, Ui, Vec2, pos2, vec2,
+};
+use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
+
+/// 波形点数 = 60，一秒一个点，正好一分钟满格。
+const WAVE_LEN: usize = 60;
+
+// 定宽列。波形列吃剩余宽度（窗口缩放时只有它变），其余列宽一分不动，
+/// 这样数值从 9 B/s 涨到 900 MB/s 也不会有任何一列位移。
+const C_NAME: f32 = 168.0;
+const C_VENDOR: f32 = 108.0;
+const C_USER: f32 = 72.0;
+const C_PORT: f32 = 72.0;
+const C_UP: f32 = 76.0;
+const C_DOWN: f32 = 76.0;
+const C_BW: f32 = 86.0;
+const C_SW: f32 = 60.0;
+const PAD_L: f32 = 10.0;
+const ROW_H: f32 = 32.0;
+
+/// 除波形外的固定占位。
+fn fixed_width() -> f32 {
+    C_NAME + C_VENDOR + C_USER + C_PORT + C_UP + C_DOWN + C_BW + C_SW + PAD_L
+}
+
+/// 波形宽度 = 剩余空间。窄窗口下变窄、宽窗口下封顶 280，绝不挤掉别的列。
+fn wave_width(avail: f32) -> f32 {
+    (avail - fixed_width()).clamp(56.0, 280.0)
+}
+
+pub struct Sentinel {
+    helper: Option<Helper>,
+    snap: Snapshot,
+    waves: HashMap<String, Wave>,
+    selected: Option<String>,
+    status: String,
+    /// 总闸：关掉 = 摘表放行所有人。
+    master: bool,
+    last_snap_ts: u64,
+    /// 最近一次操作的结果，显示在底部，别让人猜「点下去到底成没成」。
+    notice: Option<(String, Color32)>,
+    /// 用户自己点过/按过方向键选行之后，就不再自动跟第一行。
+    user_picked: bool,
+    /// 每一行开关按钮的矩形（key, rect）。测试要靠它发点击，将来 tooltip 也能用。
+    sw_hits: Vec<(String, Rect)>,
+    /// QA 用：固定选中某个应用名（不设就走「跟第一行」）。
+    pinned: Option<String>,
+}
+
+#[derive(Default)]
+struct Wave {
+    up: Vec<f64>,
+    down: Vec<f64>,
+}
+
+struct Helper {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<String>,
+    privileged: bool,
+}
+
+impl Helper {
+    fn spawn(privileged: bool, my_uid: u32) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let helper = exe
+            .parent()
+            .map(|d| d.join("fwhelper"))
+            .ok_or("找不到 helper 路径")?;
+        if !helper.exists() {
+            return Err(format!("找不到 {}", helper.display()));
+        }
+
+        let mut cmd = if privileged {
+            // Wayland 下 root 连不上显示服务，所以只有采集器提权，界面始终是用户身份。
+            let mut c = Command::new("pkexec");
+            c.arg(&helper).arg("--uid").arg(my_uid.to_string());
+            c
+        } else {
+            let mut c = Command::new(&helper);
+            c.arg("--uid").arg(my_uid.to_string());
+            c
+        };
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动采集器失败：{e}"))?;
+
+        let stdout = child.stdout.take().ok_or("采集器无输出")?;
+        let stdin = child.stdin.take().ok_or("采集器无输入")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            rx,
+            privileged,
+        })
+    }
+
+    fn send(&mut self, cmd: &Cmd) -> Result<(), String> {
+        let line = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
+        writeln!(self.stdin, "{line}").map_err(|e| format!("给采集器发命令失败：{e}"))?;
+        self.stdin.flush().map_err(|e| e.to_string())
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Sentinel {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+        let uid = crate::platform::current_uid();
+        // QA 旋钮：FWMON_ELEVATE=1 直接以 root 起采集器（跳过点按钮），
+        //         FWMON_SELECT=<应用名> 启动就选中它。都是为了截图核对。
+        let elevate = std::env::var("FWMON_ELEVATE").ok().as_deref() == Some("1");
+        let pinned = std::env::var("FWMON_SELECT").ok().filter(|s| !s.is_empty());
+        let (helper, status) = match Helper::spawn(elevate, uid) {
+            Ok(h) => (
+                Some(h),
+                if elevate {
+                    "采集器以 root 运行，可见全部用户".to_string()
+                } else {
+                    "采集器已启动（未授权，只能看到自己的进程）".to_string()
+                },
+            ),
+            Err(e) => (None, e),
+        };
+        Self {
+            pinned,
+            helper,
+            snap: Snapshot::default(),
+            waves: HashMap::new(),
+            selected: None,
+            status,
+            master: false,
+            last_snap_ts: 0,
+            notice: None,
+            user_picked: false,
+            sw_hits: Vec::new(),
+        }
+    }
+
+    /// 测试用：不连采集器，直接塞一份快照进来跑帧。
+    #[cfg(test)]
+    pub(crate) fn for_test(snap: Snapshot) -> Self {
+        Self {
+            helper: None,
+            snap,
+            waves: HashMap::new(),
+            selected: None,
+            status: String::new(),
+            master: false,
+            last_snap_ts: 0,
+            notice: None,
+            user_picked: false,
+            sw_hits: Vec::new(),
+            pinned: None,
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.pump(&ctx);
+        self.handle_keys(ui);
+        self.top_bar(ui);
+        self.bottom_bar(ui);
+        self.detail(ui);
+        egui::CentralPanel::no_frame()
+            .frame(Frame::NONE.fill(theme::BG))
+            .show(ui, |ui| self.table(ui));
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        let mut got = false;
+        let mut lines: Vec<String> = Vec::new();
+        let mut gone = false;
+        if let Some(h) = self.helper.as_mut() {
+            loop {
+                match h.rx.try_recv() {
+                    Ok(line) => lines.push(line),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for line in lines {
+            if let Ok(snap) = serde_json::from_str::<Snapshot>(&line) {
+                if snap.ts != self.last_snap_ts {
+                    self.last_snap_ts = snap.ts;
+                    self.push_waves(&snap);
+                    got = true;
+                }
+                // helper 是 root，它的成功/失败界面看不到，只能靠这条通道回传。
+                if let Some(n) = &snap.notice {
+                    let color = if n.contains("失败") { theme::DANGER } else { theme::OK };
+                    self.notice = Some((n.clone(), color));
+                }
+                self.snap = snap;
+            }
+        }
+        if gone {
+            self.status = "采集器已退出".into();
+        }
+        if got {
+            ctx.request_repaint();
+        }
+
+        if let Some(name) = self.pinned.clone() {
+            if let Some(a) = self.snap.apps.iter().find(|a| a.name == name) {
+                self.selected = Some(a.key.clone());
+                self.user_picked = true;
+            }
+        }
+        // 首屏默认选中流量最大的那条，右栏不会空着、窗口也不会跳。
+        // 用户一旦自己点选过就不再接管。
+        if self.selected.is_none() {
+            self.selected = self.snap.apps.first().map(|a| a.key.clone());
+        }
+        if !self.user_picked {
+            if let Some(first) = self.snap.apps.first() {
+                self.selected = Some(first.key.clone());
+            }
+        }
+        if let Some(sel) = self.selected.clone() {
+            if !self.snap.apps.iter().any(|a| a.key == sel) && !self.waves.contains_key(&sel) {
+                self.selected = self.snap.apps.first().map(|a| a.key.clone());
+            }
+        }
+    }
+
+    fn push_waves(&mut self, snap: &Snapshot) {
+        for app in &snap.apps {
+            let w = self.waves.entry(app.key.clone()).or_default();
+            w.up.push(app.up_bps);
+            w.down.push(app.down_bps);
+            if w.up.len() > WAVE_LEN {
+                let cut = w.up.len() - WAVE_LEN;
+                w.up.drain(..cut);
+            }
+            if w.down.len() > WAVE_LEN {
+                let cut = w.down.len() - WAVE_LEN;
+                w.down.drain(..cut);
+            }
+        }
+    }
+
+    fn handle_keys(&mut self, ui: &mut Ui) {
+        let (down, up, enter) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
+        if enter {
+            // 回车与点开关走同一段逻辑，两处行为不会走偏。
+            if let Some(sel) = self.selected.clone() {
+                if let Some(app) = self.snap.apps.iter().find(|a| a.key == sel).cloned() {
+                    self.toggle_block(&app);
+                }
+            }
+            return;
+        }
+        if !down && !up {
+            return;
+        }
+        let keys: Vec<String> = self.snap.apps.iter().map(|a| a.key.clone()).collect();
+        if keys.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected
+            .as_ref()
+            .and_then(|s| keys.iter().position(|k| k == s))
+            .unwrap_or(0);
+        let next = if down {
+            (cur + 1).min(keys.len() - 1)
+        } else {
+            cur.saturating_sub(1)
+        };
+        self.selected = Some(keys[next].clone());
+        self.user_picked = true;
+    }
+
+    fn send(&mut self, cmd: Cmd) {
+        let Some(h) = self.helper.as_mut() else {
+            self.notice = Some(("采集器没在运行".into(), theme::DANGER));
+            return;
+        };
+        match h.send(&cmd) {
+            Ok(()) => {
+                if let Cmd::Block { key } = &cmd {
+                    self.notice = Some((format!("已下发阻断：{key}"), theme::WARN));
+                }
+            }
+            Err(e) => self.notice = Some((e, theme::DANGER)),
+        }
+    }
+
+    fn toggle_block(&mut self, app: &AppNet) {
+        // 没有特权时改不了防火墙，直接说清楚，别让按钮点了像坏了一样。
+        if !self.snap.privileged {
+            self.notice = Some((
+                "要改防火墙规则需要先授权（采集器以 root 运行）".into(),
+                theme::WARN,
+            ));
+            return;
+        }
+        let blocked = app.blocked;
+        let key = app.key.clone();
+        if blocked {
+            self.send(Cmd::Unblock { key });
+        } else {
+            self.send(Cmd::Block { key });
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        egui::Panel::top("bar")
+            .exact_size(46.0)
+            .frame(
+                Frame::NONE
+                    .fill(theme::DOCK)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .stroke(Stroke::new(1.0, theme::SEP)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("天网哨兵").size(14.0).color(theme::TEXT));
+                    ui.label(
+                        RichText::new(format!("{} 个应用联网", self.snap.apps.len()))
+                            .size(11.0)
+                            .color(theme::FAINT),
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // 总闸：只在有阻断时才亮起来，平时就是一个普通按钮。
+                        let active = self.snap.apps.iter().filter(|a| a.blocked).count();
+                        let (label, color) = if active > 0 {
+                            (format!("全部放行（拦截中 {active}）"), theme::WARN)
+                        } else {
+                            ("拦截未启用".to_string(), theme::FAINT)
+                        };
+                        let btn = Button::new(RichText::new(label).size(11.5).color(color))
+                            .fill(if active > 0 { theme::FIELD } else { theme::DOCK })
+                            .min_size(vec2(140.0, 24.0));
+                        if ui.add(btn).clicked() && (active > 0 || self.master) {
+                            self.send(Cmd::Release);
+                            self.master = false;
+                            self.notice = Some(("已全部放行，规则表已摘除".into(), theme::OK));
+                        }
+
+                        if !self.snap.privileged && self.snap.error.is_none() {
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("授权查看全部").size(11.5))
+                                        .min_size(vec2(110.0, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                self.elevate();
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn elevate(&mut self) {
+        if let Some(old) = self.helper.as_mut() {
+            let _ = old.send(&Cmd::Release);
+            let _ = old.send(&Cmd::Quit);
+            let _ = old.child.kill();
+        }
+        self.helper = None;
+        let uid = crate::platform::current_uid();
+        match Helper::spawn(true, uid) {
+            Ok(h) => {
+                self.status = "采集器以 root 运行，可见全部用户".into();
+                self.helper = Some(h);
+            }
+            Err(e) => self.notice = Some((format!("授权失败：{e}"), theme::DANGER)),
+        }
+    }
+
+    fn bottom_bar(&mut self, ui: &mut Ui) {
+        egui::Panel::bottom("status")
+            .exact_size(28.0)
+            .frame(
+                Frame::NONE
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(14, 4)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some((msg, color)) = &self.notice {
+                        ui.label(RichText::new(msg).size(11.0).color(*color));
+                    } else if let Some(err) = &self.snap.error {
+                        ui.label(RichText::new(format!("采集异常：{err}")).size(11.0).color(theme::DANGER));
+                    } else {
+                        ui.label(RichText::new(&self.status).size(11.0).color(theme::FAINT));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("↑ 上行  ↓ 下行  ·  ↑↓ 键切换")
+                                .size(10.5)
+                                .color(theme::FAINT),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn table(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        let wave_w = wave_width(ui.available_width());
+        header_row(ui, wave_w);
+
+        let mut action: Option<AppNet> = None;
+        let mut clicked_row: Option<String> = None;
+        self.sw_hits.clear();
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.snap.apps.is_empty() {
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(if self.snap.privileged {
+                                "当前没有联网进程"
+                            } else {
+                                "未授权：只能看到自己用户下的联网进程"
+                            })
+                            .size(12.0)
+                            .color(theme::FAINT),
+                        );
+                    });
+                    return;
+                }
+
+                for (idx, app) in self.snap.apps.iter().enumerate() {
+                    let sel = self.selected.as_deref() == Some(app.key.as_str());
+                    let (rect, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), ROW_H),
+                        Sense::hover(),
+                    );
+
+                    let bg = if sel {
+                        theme::ROW_SEL
+                    } else if idx % 2 == 0 {
+                        theme::ROW
+                    } else {
+                        theme::ROW_ALT
+                    };
+                    ui.painter().rect_filled(rect, 0.0, bg);
+
+                    // 开关按钮的矩形先算出来，行点击要避开它，否则按钮永远点不动。
+                    let sw_rect = Rect::from_min_size(
+                        pos2(rect.right() - C_SW - 6.0, rect.top() + 4.0),
+                        vec2(C_SW, ROW_H - 8.0),
+                    );
+                    let click_rect = Rect::from_min_max(
+                        rect.min,
+                        pos2(rect.right() - C_SW - 10.0, rect.max.y),
+                    );
+                    let row_resp = ui.interact(
+                        click_rect,
+                        ui.id().with(("row", idx)),
+                        Sense::click(),
+                    );
+                    if row_resp.hovered() && !sel {
+                        ui.painter().rect_filled(click_rect, 0.0, theme::ROW_HOVER);
+                    }
+                    if row_resp.clicked() {
+                        clicked_row = Some(app.key.clone());
+                    }
+
+                    let mut x = rect.left() + 10.0;
+                    let y = rect.center().y;
+
+                    // 应用名 · 他人进程前面一个小圆点
+                    if !app.mine {
+                        ui.painter().circle_filled(
+                            pos2(x + 2.0, y),
+                            2.6,
+                            theme::WARN,
+                        );
+                    }
+                    let name_x = if app.mine { x } else { x + 10.0 };
+                    cell_text(
+                        ui,
+                        name_x,
+                        y,
+                        C_NAME - 14.0,
+                        &app.name,
+                        if app.blocked { theme::FAINT } else { theme::TEXT },
+                        false,
+                        12.0,
+                    );
+                    x += C_NAME;
+
+                    cell_text(ui, x, y, C_VENDOR - 8.0, &app.vendor, theme::DIM, false, 11.5);
+                    x += C_VENDOR;
+
+                    cell_text(
+                        ui,
+                        x,
+                        y,
+                        C_USER - 8.0,
+                        &app.user,
+                        if app.mine { theme::DIM } else { theme::WARN },
+                        false,
+                        11.5,
+                    );
+                    x += C_USER;
+
+                    let ports = ports_text(app);
+                    cell_text(ui, x, y, C_PORT - 8.0, &ports, theme::DIM, false, 11.5);
+                    x += C_PORT;
+
+                    let (up_v, up_u) = human_rate(app.up_bps);
+                    let (dn_v, dn_u) = human_rate(app.down_bps);
+                    let (bw_v, bw_u) = human_rate(app.bps());
+                    cell_num(ui, x, y, C_UP - 6.0, &format!("{up_v} {up_u}"), theme::DIM);
+                    x += C_UP;
+                    cell_num(ui, x, y, C_DOWN - 6.0, &format!("{dn_v} {dn_u}"), theme::DIM);
+                    x += C_DOWN;
+                    cell_num(ui, x, y, C_BW - 6.0, &format!("{bw_v} {bw_u}"), theme::TEXT);
+                    x += C_BW;
+
+                    let wave_rect = Rect::from_min_size(
+                        pos2(x + 2.0, rect.top() + 5.0),
+                        vec2(wave_w - 8.0, ROW_H - 10.0),
+                    );
+                    match self.waves.get(&app.key) {
+                        Some(w) if w.up.len() > 2 => sparkline(ui, wave_rect, &w.up, &w.down),
+                        _ => {
+                            ui.painter().text(
+                                pos2(wave_rect.left(), wave_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                "采样中…",
+                                FontId::proportional(10.0),
+                                theme::SEP,
+                            );
+                        }
+                    }
+                    x += wave_w;
+                    let _ = x;
+
+                    // 开关：按钮本身承担状态，不再单列一列「状态」。
+                    let (label, fg, fill) = if app.blocked {
+                        ("已阻断", theme::TEXT, theme::DANGER.gamma_multiply(0.55))
+                    } else {
+                        ("允许", theme::FAINT, theme::FIELD)
+                    };
+                    let btn = Button::new(RichText::new(label).size(11.0).color(fg))
+                        .fill(fill)
+                        .min_size(sw_rect.size());
+                    if ui.put(sw_rect, btn).clicked() {
+                        action = Some(app.clone());
+                    }
+                    self.sw_hits.push((app.key.clone(), sw_rect));
+                }
+            });
+
+        if let Some(key) = clicked_row {
+            self.selected = Some(key);
+            self.user_picked = true;
+        }
+        if let Some(app) = action {
+            self.toggle_block(&app);
+        }
+    }
+
+    fn detail(&mut self, ui: &mut Ui) {
+        let Some(sel) = self.selected.clone() else { return };
+        let Some(app) = self.snap.apps.iter().find(|a| a.key == sel).cloned() else {
+            return;
+        };
+        egui::Panel::right("detail")
+            .exact_size(300.0)
+            .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(theme::DOCK)
+                    .inner_margin(Margin::symmetric(12, 12))
+                    .stroke(Stroke::new(1.0, theme::SEP)),
+            )
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(&app.name)
+                        .size(14.0)
+                        .color(theme::TEXT),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("{} · {}", app.vendor, app.user))
+                        .size(11.0)
+                        .color(theme::FAINT),
+                );
+                ui.add_space(10.0);
+
+                kv(ui, "可执行文件", &short_exe(&app.exe));
+                kv(ui, "用户", &format!("{}（uid {}）", app.user, app.uid));
+                kv(ui, "进程", &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)));
+                kv(ui, "连接", &format!("{} 条", app.conns));
+                kv(
+                    ui,
+                    "监听端口",
+                    &if app.listen_ports.is_empty() {
+                        "—".to_string()
+                    } else {
+                        app.listen_ports
+                            .iter()
+                            .map(|p| p.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                );
+                kv(ui, "累计上行", &human_bytes(app.total_up));
+                kv(ui, "累计下行", &human_bytes(app.total_down));
+
+                ui.add_space(8.0);
+                let (label, fill) = if app.blocked {
+                    ("解除阻断", theme::FIELD)
+                } else {
+                    ("阻断它的网络", theme::DANGER.gamma_multiply(0.45))
+                };
+                if ui
+                    .add(
+                        Button::new(RichText::new(label).size(12.0))
+                            .fill(fill)
+                            .min_size(vec2(ui.available_width(), 28.0)),
+                    )
+                    .clicked()
+                {
+                    self.toggle_block(&app);
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(RichText::new("连接").size(11.5).color(theme::DIM));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("conns")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for c in &app.conn_list {
+                            let text = format!("{} {} ← {}", c.proto, c.local_port, c.peer);
+                            ui.label(RichText::new(text).size(10.5).color(theme::FAINT));
+                        }
+                        if app.conns > 30 {
+                            ui.label(
+                                RichText::new(format!("仅显示前 30 条，共 {} 条", app.conns))
+                                    .size(10.0)
+                                    .color(theme::FAINT),
+                            );
+                        }
+                    });
+            });
+    }
+}
+
+impl eframe::App for Sentinel {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // 关窗口前把规则摘掉，绝不给系统留一张拦人的表。
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            if let Some(h) = self.helper.as_mut() {
+                let _ = h.send(&Cmd::Release);
+                let _ = h.send(&Cmd::Quit);
+            }
+        }
+        self.draw(ui);
+    }
+}
+
+fn header_row(ui: &mut Ui, wave_w: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme::CHROME);
+    let y = rect.center().y;
+    let mut x = rect.left() + PAD_L;
+    for (label, w, right) in [
+        ("应用", C_NAME, false),
+        ("厂商", C_VENDOR, false),
+        ("用户", C_USER, false),
+        ("端口", C_PORT, false),
+        ("上行", C_UP, true),
+        ("下行", C_DOWN, true),
+        ("带宽", C_BW, true),
+    ] {
+        let color = theme::FAINT;
+        let align = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+        let px = if right { x + w - 6.0 } else { x };
+        ui.painter()
+            .text(pos2(px, y), align, label, FontId::proportional(10.5), color);
+        x += w;
+    }
+    let _ = wave_w;
+    ui.painter().text(
+        pos2(x + 4.0, y),
+        Align2::LEFT_CENTER,
+        "网络占用（近 1 分钟）",
+        FontId::proportional(10.5),
+        theme::FAINT,
+    );
+}
+
+fn cell_text(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32, right: bool, size: f32) {
+    let (pos, align) = if right {
+        (pos2(x + w, y), Align2::RIGHT_CENTER)
+    } else {
+        (pos2(x, y), Align2::LEFT_CENTER)
+    };
+    // 手动截断：egui 的 painter.text 不做省略号，长路径会捅到下一列去。
+    let max_chars = (w / (size * 0.62)).max(3.0) as usize;
+    let shown = ellipsize(text, max_chars);
+    ui.painter()
+        .text(pos, align, shown, FontId::proportional(size), color);
+}
+
+fn cell_num(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32) {
+    // 右对齐贴住列右边界，数值变长只往左长，永远不会挤到前一列里去。
+    ui.painter().text(
+        pos2(x + w, y),
+        Align2::RIGHT_CENTER,
+        text,
+        FontId::monospace(10.5),
+        color,
+    );
+}
+
+fn ellipsize(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64]) {
+    let painter = ui.painter();
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, theme::SEP),
+    );
+    let max = up
+        .iter()
+        .chain(down.iter())
+        .fold(1024.0_f64, |a, b| a.max(*b));
+    let step = rect.width() / (WAVE_LEN - 1) as f32;
+
+    for (vals, color) in [(up, theme::ACCENT), (down, theme::OK)] {
+        let n = vals.len();
+        if n < 2 {
+            continue;
+        }
+        // 右对齐：最新采样永远贴着右边，数据不够时左边留白，波形不会横向伸缩。
+        let x0 = rect.right() - (n - 1) as f32 * step;
+        let mut prev: Option<Pos2> = None;
+        for (i, v) in vals.iter().enumerate() {
+            let h = ((v / max).clamp(0.0, 1.0) as f32) * rect.height();
+            let p = pos2(x0 + i as f32 * step, rect.bottom() - h);
+            if let Some(q) = prev {
+                painter.line_segment([q, p], Stroke::new(1.2, color));
+            }
+            prev = Some(p);
+        }
+    }
+}
+
+fn ports_text(app: &AppNet) -> String {
+    if app.listen_ports.is_empty() {
+        "—".into()
+    } else {
+        let mut s: Vec<String> = app.listen_ports.iter().take(2).map(|p| p.to_string()).collect();
+        if app.listen_ports.len() > 2 {
+            s.push("…".into());
+        }
+        s.join(" ")
+    }
+}
+
+fn pid_list(pids: &[i32]) -> String {
+    let mut s: Vec<String> = pids.iter().take(4).map(|p| p.to_string()).collect();
+    if pids.len() > 4 {
+        s.push("…".into());
+    }
+    s.join(" ")
+}
+
+fn short_exe(exe: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut s = if !home.is_empty() && exe.starts_with(&home) {
+        exe.replacen(&home, "~", 1)
+    } else {
+        exe.to_string()
+    };
+    if s.chars().count() > 40 {
+        let head: String = s.chars().take(18).collect();
+        let tail: String = s.chars().rev().take(18).collect::<String>().chars().rev().collect();
+        s = format!("{head}…{tail}");
+    }
+    s
+}
+
+fn kv(ui: &mut Ui, key: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(key).size(11.0).color(theme::FAINT));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(value).size(11.0).color(theme::DIM));
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AppNet;
+
+    fn snapshot(privileged: bool) -> Snapshot {
+        Snapshot {
+            ts: 1,
+            privileged,
+            apps: vec![
+                AppNet {
+                    key: "k1".into(),
+                    name: "curl".into(),
+                    vendor: "curl 项目".into(),
+                    uid: 1000,
+                    user: "skynet".into(),
+                    mine: true,
+                    conns: 1,
+                    up_bps: 100.0,
+                    down_bps: 200.0,
+                    ..Default::default()
+                },
+                AppNet {
+                    key: "k2".into(),
+                    name: "sshd".into(),
+                    vendor: "OpenSSH".into(),
+                    uid: 0,
+                    user: "root".into(),
+                    mine: false,
+                    conns: 1,
+                    ..Default::default()
+                },
+            ],
+            error: None,
+            notice: None,
+        }
+    }
+
+    fn frame(ctx: &egui::Context, s: &mut Sentinel, events: Vec<egui::Event>) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 720.0))),
+            ..Default::default()
+        };
+        raw.events = events;
+        let mut out = ctx.run_ui(raw, |ui| s.draw(ui));
+        // 测试里没人上传贴图，不清掉会在 Drop 时断言 panic
+        out.textures_delta.clear();
+    }
+
+    /// 点开关的完整路径：布局出矩形 → 移动 → 按下 → 抬起。
+    /// 没有特权时必须给出「为什么点了没反应」，而不是静默。
+    #[test]
+    fn clicking_switch_without_privilege_explains_why() {
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(snapshot(false));
+        frame(&ctx, &mut s, vec![]);
+        let (_, rect) = s
+            .sw_hits
+            .iter()
+            .find(|(k, _)| k == "k1")
+            .expect("第一行应该有开关按钮")
+            .clone();
+        let pos = rect.center();
+        let btn = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&ctx, &mut s, vec![egui::Event::PointerMoved(pos)]);
+        frame(&ctx, &mut s, vec![btn(true)]);
+        frame(&ctx, &mut s, vec![btn(false)]);
+
+        let (msg, _) = s.notice.clone().expect("点开关后必须给提示");
+        assert!(msg.contains("授权"), "提示内容不对：{msg}");
+    }
+
+    /// 开关按钮不能被整行点击吃掉——两者都要能点到。
+    #[test]
+    fn switch_button_does_not_overlap_row_click_area() {
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(snapshot(false));
+        frame(&ctx, &mut s, vec![]);
+        let (_, sw) = s.sw_hits.first().expect("没有按钮").clone();
+        // 行的可点区域必须止于按钮左边，否则按钮永远点不动
+        assert!(sw.left() > PAD_L + C_NAME, "开关位置异常");
+        assert!(sw.width() <= C_SW + 1.0);
+    }
+
+    /// 回车与点按钮走同一条路：选中项按回车也要给同样的反馈。
+    #[test]
+    fn enter_key_triggers_same_path_as_click() {
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(snapshot(false));
+        frame(&ctx, &mut s, vec![]);
+        s.selected = Some("k1".into());
+        let ev = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(&ctx, &mut s, vec![ev]);
+        let (msg, _) = s.notice.clone().expect("回车也该有提示");
+        assert!(msg.contains("授权"), "提示内容不对：{msg}");
+    }
+}

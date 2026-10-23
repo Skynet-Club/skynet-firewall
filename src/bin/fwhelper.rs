@@ -1,0 +1,148 @@
+//! fwhelper — 采集 + 拦截端，需要 root。
+//!
+//! 协议很简单：每秒往 stdout 写一行 JSON 快照；从 stdin 读一行 JSON 命令。
+//! 不监听端口、不写数据库、不联网。
+//!
+//! 用法：
+//!   fwhelper --once            打印一份快照就退出（脚本/排障用）
+//!   fwhelper --uid 1000        以「屏幕前这个用户」的视角标注我/他人
+//!   fwhelper --release         摘掉拦截表、把进程搬回原位（收拾残局）
+//!   fwhelper                   正常服务模式（由 fwmon 用 pkexec 拉起）
+
+use fwcore::model::{Cmd, now_unix};
+use fwcore::platform::{Backend, backend};
+use std::io::{BufRead, Write};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+
+    if args.iter().any(|a| a == "--release") {
+        match fwcore::guard::Guard::recover_from_disk() {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("恢复失败：{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let my_uid = arg("--uid")
+        .and_then(|s| s.parse::<u32>().ok())
+        .or_else(|| {
+            std::env::var("PKEXEC_UID")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .or_else(|| {
+            std::env::var("SUDO_UID")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or_else(fwcore::platform::current_uid);
+
+    let mut be = backend();
+
+    if args.iter().any(|a| a == "--dump-raw") {
+        // 排障用：把 ss 解析结果原样打出来，跟 `ss` 的原始输出逐条对账。
+        let out = std::process::Command::new("ss")
+            .args(["-t", "-a", "-n", "-i", "-e"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        for c in fwcore::sample::parse_ss(&text, "tcp") {
+            if c.recv > 0 || c.sent > 0 {
+                println!(
+                    "ino={} lport={} peer={} sent={} recv={}",
+                    c.ino,
+                    c.lport,
+                    c.peer(),
+                    c.sent,
+                    c.recv
+                );
+            }
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--once") {
+        let snap = be.snapshot(my_uid);
+        println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+        return;
+    }
+
+    // 命令线程：GUI 关闭管道断开时读端返回 0，这里自然退出。
+    let (tx, rx): (_, Receiver<Cmd>) = channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            let line = line.trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Cmd>(&line) {
+                Ok(cmd) => {
+                    if tx.send(cmd).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => eprintln!("看不懂的命令：{e}"),
+            }
+        }
+        // stdin 关了 = 界面没了。发一个 Release 让主循环收尾。
+        let _ = tx.send(Cmd::Quit);
+    });
+
+    let mut out = std::io::stdout();
+    let mut notice: Option<String> = None;
+    loop {
+        // 先处理命令，再采样，保证「点了阻断」下一帧就生效。
+        loop {
+            match rx.try_recv() {
+                Ok(Cmd::Block { key }) => {
+                    let snap = be.snapshot(my_uid);
+                    let found = snap.apps.iter().find(|a| a.key == key);
+                    let pids = found.map(|a| a.pids.clone()).unwrap_or_default();
+                    let conns = found.map(|a| a.conn_list.clone()).unwrap_or_default();
+                    match be.block(&key, &pids, &conns) {
+                        Ok(()) => notice = Some(format!("已阻断（{} 个进程）", pids.len())),
+                        Err(e) => notice = Some(format!("阻断失败：{e}")),
+                    }
+                }
+                Ok(Cmd::Unblock { key }) => {
+                    notice = Some(match be.unblock(&key) {
+                        Ok(()) => "已解除阻断".to_string(),
+                        Err(e) => format!("解除失败：{e}"),
+                    });
+                }
+                Ok(Cmd::Release) => {
+                    notice = Some(match be.release() {
+                        Ok(()) => "已全部放行".to_string(),
+                        Err(e) => format!("全部放行失败：{e}"),
+                    });
+                }
+                Ok(Cmd::Quit) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        let mut snap = be.snapshot(my_uid);
+        snap.ts = now_unix();
+        snap.notice = notice.take();
+        if serde_json::to_writer(&mut out, &snap).is_err() {
+            break;
+        }
+        if writeln!(out).is_err() || out.flush().is_err() {
+            break; // 界面关了
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+    }
+
+    // 无论是正常退出还是被关掉，都不留规则在系统里。
+    let _ = be.release();
+}
