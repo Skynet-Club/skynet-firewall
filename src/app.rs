@@ -1666,7 +1666,9 @@ fn conn_parts(c: &Conn) -> (String, String, String) {
     } else {
         c.local_port.to_string()
     };
-    let peer = peer_text(&c.peer, 21);
+    // 对端收窄到 16 字符：腾出的宽度给行尾那一列速率，
+    // 否则终端里只有端口和状态，切换方向时用户看不出任何区别。
+    let peer = peer_text(&c.peer, 16);
     let state: String = short_state(&c.state).chars().take(6).collect();
     (port, peer, state)
 }
@@ -1680,6 +1682,20 @@ fn peer_text(peer: &str, max: usize) -> String {
     let mut s: String = peer.chars().take(max - 2).collect();
     s.push_str("..");
     s
+}
+
+/// 终端行尾的速率：短到只占 6 列。0 显示成 `-`，免得一串 0 晃眼。
+fn rate_short(bps: f64) -> String {
+    if bps < 1.0 {
+        return "-".to_string();
+    }
+    if bps < 1000.0 {
+        format!("{bps:.0}B")
+    } else if bps < 1_000_000.0 {
+        format!("{:.0}K", bps / 1000.0)
+    } else {
+        format!("{:.1}M", bps / 1_000_000.0)
+    }
 }
 
 /// 画一行连接：四段各自定位、各自上色，形成终端里那种分栏。
@@ -1697,10 +1713,23 @@ fn conn_row(ui: &mut Ui, c: &Conn, sort: ConnSort) {
     let x = rect.left();
     let (port, peer, state) = conn_parts(c);
     let mono = FontId::monospace(10.5);
-    p.text(pos2(x + 34.0, cy), Align2::RIGHT_CENTER, port, mono.clone(), main);
-    p.text(pos2(x + 38.0, cy), Align2::LEFT_CENTER, "->", mono.clone(), dim);
-    p.text(pos2(x + 62.0, cy), Align2::LEFT_CENTER, peer, mono.clone(), main);
-    p.text(pos2(x + 196.0, cy), Align2::LEFT_CENTER, state, mono, dim);
+    p.text(pos2(x + 28.0, cy), Align2::RIGHT_CENTER, port, mono.clone(), main);
+    p.text(pos2(x + 32.0, cy), Align2::LEFT_CENTER, "->", mono.clone(), dim);
+    p.text(pos2(x + 50.0, cy), Align2::LEFT_CENTER, peer, mono.clone(), main);
+    p.text(pos2(x + 154.0, cy), Align2::LEFT_CENTER, state, mono.clone(), dim);
+    // 行尾这一列跟着方向走：按上行排就显示上行速率，按下行排就显示下行速率。
+    // 这才是切换方向时真正变的东西——顺序和颜色只是附带。
+    let rate = match sort {
+        ConnSort::Up => c.up_bps,
+        ConnSort::Down => c.down_bps,
+    };
+    p.text(
+        pos2(x + 258.0, cy),
+        Align2::RIGHT_CENTER,
+        rate_short(rate),
+        mono,
+        main,
+    );
 }
 
 /// 分组头补到固定宽度，右端对齐——否则 tcp 组和 udp 组的横线收在两种位置。
@@ -1824,7 +1853,7 @@ mod tests {
         let (pb, peer_b, sb) = conn_parts(&b);
         assert_eq!(pa, "80");
         assert_eq!(pb, "45678");
-        assert!(peer_a.chars().count() <= 21 && peer_b.chars().count() <= 21);
+        assert!(peer_a.chars().count() <= 16 && peer_b.chars().count() <= 16);
         assert_eq!(sa, "ESTAB");
         assert_eq!(sb, "CLOSEW"); // 缩写后正好 6 列
         assert!(peer_a.is_ascii() && peer_b.is_ascii());
@@ -1884,6 +1913,18 @@ mod tests {
         assert!(matches!(kill_step(Some(&expired), "k1", now), KillStep::Arm(_)));
         // 上膛的是别的应用 → 不能替它开火
         assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
+    }
+
+    /// 行尾速率：短格式不超 6 列，0 显示成 `-`。
+    #[test]
+    fn rate_short_format() {
+        assert_eq!(rate_short(0.0), "-");
+        assert_eq!(rate_short(512.0), "512B");
+        assert_eq!(rate_short(1_500.0), "2K");
+        assert_eq!(rate_short(1_500_000.0), "1.5M");
+        for v in [999.0, 999_999.0, 999_900_000.0] {
+            assert!(rate_short(v).chars().count() <= 6, "{} 太长", rate_short(v));
+        }
     }
 
     /// 点表头切换排序：名字升序 / 带宽降序，两种排法结果必须不同。

@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "skynet-firewall"
-version = "1.0.29"
+version = "1.0.30"
 dependencies = [
  "eframe",
  "egui",
