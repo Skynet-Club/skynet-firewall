@@ -76,6 +76,17 @@ pub struct Sentinel {
     detail_open: bool,
     /// 「关闭进程」的二次确认：(应用 key, 到期时刻)。3 秒内不再点就失效。
     kill_confirm: Option<(String, std::time::Instant)>,
+    /// 采集器挂了之后的自动重连：下次尝试时刻与已试次数（退避用）。
+    reconnect_at: Option<std::time::Instant>,
+    reconnect_tries: u32,
+    /// 上次成功启动时是否用了提权，重连时沿用。
+    last_elevate: bool,
+    /// 搜索词：匹配应用名 / 厂商 / 用户名（大小写不敏感）。
+    query: String,
+    /// 只显示当前有流量的（速率 > 0）
+    only_active: bool,
+    /// 只显示别人用户开的
+    only_others: bool,
     last_snap_ts: u64,
     /// 最近一次操作的结果，显示在底部，别让人猜「点下去到底成没成」。
     notice: Option<(String, Color32)>,
@@ -218,6 +229,12 @@ impl Sentinel {
             status,
             detail_open: true,
             kill_confirm: None,
+            reconnect_at: None,
+            reconnect_tries: 0,
+            last_elevate: want_elevate,
+            query: String::new(),
+            only_active: false,
+            only_others: false,
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -237,6 +254,12 @@ impl Sentinel {
             status: String::new(),
             detail_open: true,
             kill_confirm: None,
+            reconnect_at: None,
+            reconnect_tries: 0,
+            last_elevate: false,
+            query: String::new(),
+            only_active: false,
+            only_others: false,
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -249,6 +272,7 @@ impl Sentinel {
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
+        self.try_reconnect();
         self.handle_keys(ui);
         self.top_bar(ui);
         self.bottom_bar(ui);
@@ -291,7 +315,18 @@ impl Sentinel {
             }
         }
         if gone {
-            self.status = "采集器已退出".into();
+            // 必须收割一次，否则子进程会变成僵尸挂在进程表里。
+            // 先 kill 再 wait：管道关了但进程还活着时，直接 wait 会卡住 UI 线程。
+            if let Some(mut dead) = self.helper.take() {
+                let _ = dead.child.kill();
+                let _ = dead.child.wait();
+            }
+            if self.reconnect_at.is_none() {
+                self.reconnect_at =
+                    Some(std::time::Instant::now() + Duration::from_secs(1));
+                self.reconnect_tries = 0;
+            }
+            self.status = "采集器断开，正在重连…".into();
         }
         if got {
             ctx.request_repaint();
@@ -301,6 +336,38 @@ impl Sentinel {
         if let Some(sel) = self.selected.clone() {
             if !self.snap.apps.iter().any(|a| a.key == sel) && !self.waves.contains_key(&sel) {
                 self.selected = self.snap.apps.first().map(|a| a.key.clone());
+            }
+        }
+    }
+
+    /// 采集器断了就自己接回来。
+    ///
+    /// 以前只会把底栏改成「已退出」，数据停在最后一帧——看着像卡死，
+    /// 而规则可能还在生效，用户完全不知道。现在按 1/2/4/8…30 秒退避重试。
+    fn try_reconnect(&mut self) {
+        let Some(at) = self.reconnect_at else { return };
+        if std::time::Instant::now() < at {
+            return;
+        }
+        let uid = crate::platform::current_uid();
+        match Helper::spawn(self.last_elevate, uid) {
+            Ok(h) => {
+                self.helper = Some(h);
+                self.reconnect_at = None;
+                self.reconnect_tries = 0;
+                self.notice = Some(("采集器已重新连上".into(), theme::OK));
+                self.status = if self.last_elevate {
+                    "采集器以 root 运行，可见全部用户".into()
+                } else {
+                    "采集器已启动".into()
+                };
+            }
+            Err(e) => {
+                self.reconnect_tries = self.reconnect_tries.saturating_add(1);
+                let secs = (1u64 << self.reconnect_tries.min(4)).min(30);
+                self.reconnect_at =
+                    Some(std::time::Instant::now() + Duration::from_secs(secs));
+                self.status = format!("采集器断开，{secs} 秒后重试（{e}）");
             }
         }
     }
@@ -437,6 +504,17 @@ impl Sentinel {
                             .color(theme::FAINT),
                     );
 
+                    ui.add_space(14.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .hint_text("搜应用 / 厂商 / 用户")
+                            .desired_width(170.0)
+                            .font(egui::TextStyle::Body),
+                    );
+                    // 两个筛子：有流量、只看别人用户的
+                    filter_chip(ui, "有流量", &mut self.only_active);
+                    filter_chip(ui, "他人", &mut self.only_others);
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // 拦截数只做统计，不再是按钮：解除拦截在详情卡里逐个做。
                         let active = self.snap.apps.iter().filter(|a| a.blocked).count();
@@ -476,6 +554,8 @@ impl Sentinel {
             Ok(h) => {
                 self.status = "采集器以 root 运行，可见全部用户".into();
                 self.helper = Some(h);
+                self.last_elevate = true;
+                self.reconnect_at = None;
             }
             Err(e) => self.notice = Some((format!("授权失败：{e}"), theme::DANGER)),
         }
@@ -576,18 +656,31 @@ impl Sentinel {
 
         let mut clicked_row: Option<String> = None;
 
+        // 三个筛子：搜索词（名字/厂商/用户）、有流量、只看他人。
+        // 过滤只影响显示，不影响采集与拦截状态。
+        let q = self.query.trim().to_lowercase();
+        let visible: Vec<&AppNet> = self
+            .snap
+            .apps
+            .iter()
+            .filter(|a| matches_filter(a, &q, self.only_active, self.only_others))
+            .collect();
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.snap.apps.is_empty() {
+                if visible.is_empty() {
                     ui.add_space(28.0);
                     ui.vertical_centered(|ui| {
+                        let msg = if !self.snap.apps.is_empty() {
+                            "没有匹配的应用（清掉筛选试试）"
+                        } else if self.snap.privileged {
+                            "当前没有联网进程"
+                        } else {
+                            "未授权：只能看到自己用户下的联网进程"
+                        };
                         ui.label(
-                            RichText::new(if self.snap.privileged {
-                                "当前没有联网进程"
-                            } else {
-                                "未授权：只能看到自己用户下的联网进程"
-                            })
+                            RichText::new(msg)
                             .size(12.0)
                             .color(theme::FAINT),
                         );
@@ -595,7 +688,7 @@ impl Sentinel {
                     return;
                 }
 
-                for (idx, app) in self.snap.apps.iter().enumerate() {
+                for (idx, app) in visible.iter().enumerate() {
                     let sel = self.selected.as_deref() == Some(app.key.as_str());
                     let (rect, _) = ui.allocate_exact_size(
                         vec2(ui.available_width(), ROW_H),
@@ -932,6 +1025,7 @@ impl Sentinel {
                 KillStep::Fire => {
                     self.send(Cmd::Kill {
                         key: app.key.clone(),
+                        exe: app.exe.clone(),
                     });
                     self.kill_confirm = None;
                 }
@@ -1190,6 +1284,41 @@ fn kill_step(armed: Option<&(String, std::time::Instant)>, key: &str, now: std::
     }
 }
 
+/// 一行是否通过筛选。q 已转小写；空 q 表示不按关键词筛。
+fn matches_filter(a: &AppNet, q: &str, only_active: bool, only_others: bool) -> bool {
+    if only_active && a.bps() < 1.0 {
+        return false;
+    }
+    if only_others && a.mine {
+        return false;
+    }
+    if q.is_empty() {
+        return true;
+    }
+    a.name.to_lowercase().contains(q)
+        || a.vendor.to_lowercase().contains(q)
+        || a.user.to_lowercase().contains(q)
+}
+
+/// 顶栏的小筛选开关。选中态用亮底，跟普通按钮区分得开。
+fn filter_chip(ui: &mut Ui, label: &str, on: &mut bool) {
+    let (fg, fill) = if *on {
+        (theme::TEXT, theme::ROW_SEL)
+    } else {
+        (theme::FAINT, theme::FIELD)
+    };
+    if ui
+        .add(
+            Button::new(RichText::new(label).size(10.5).color(fg))
+                .fill(fill)
+                .min_size(vec2(50.0, 20.0)),
+        )
+        .clicked()
+    {
+        *on = !*on;
+    }
+}
+
 /// 页签按钮：选中态用暗绿底 + 荧光绿字，未选中压成灰。返回是否被点。
 fn tab_button(ui: &mut Ui, name: &str, n: usize, active: bool, w: f32) -> bool {
     let (fg, fill) = if active {
@@ -1425,6 +1554,34 @@ mod tests {
         assert!(matches!(kill_step(Some(&expired), "k1", now), KillStep::Arm(_)));
         // 上膛的是别的应用 → 不能替它开火
         assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
+    }
+
+    /// 筛选：关键词打名字/厂商/用户三处，两个开关各管一档。
+    #[test]
+    fn filter_matches_name_vendor_and_user() {
+        use crate::model::AppNet;
+        let mut a = AppNet {
+            name: "WeChat".into(),
+            vendor: "腾讯".into(),
+            user: "skynet".into(),
+            mine: true,
+            ..Default::default()
+        };
+        assert!(matches_filter(&a, "", false, false));
+        assert!(matches_filter(&a, "wechat", false, false), "名字应大小写不敏感");
+        assert!(matches_filter(&a, "腾讯", false, false), "厂商也要能搜");
+        assert!(matches_filter(&a, "skynet", false, false), "用户也要能搜");
+        assert!(!matches_filter(&a, "飞书", false, false));
+
+        // 没有流量时被「有流量」筛掉
+        assert!(!matches_filter(&a, "", true, false));
+        a.down_bps = 100.0;
+        assert!(matches_filter(&a, "", true, false));
+
+        // 自己的进程被「只看他人」筛掉
+        assert!(!matches_filter(&a, "", false, true));
+        a.mine = false;
+        assert!(matches_filter(&a, "", false, true));
     }
 
     /// 连接区默认看 tcp。

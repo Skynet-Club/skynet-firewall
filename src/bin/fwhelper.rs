@@ -19,11 +19,22 @@ use std::time::Duration;
 ///
 /// 只发 TERM 不发 KILL：给应用一个自己收尾的机会（存盘、关连接）。
 /// 不理会信号的进程会留在列表里，用户可以再点一次。
-fn kill_pids(pids: &[i32]) -> Result<usize, String> {
+fn kill_pids(pids: &[i32], expect_exe: &str) -> Result<(usize, usize), String> {
     let mut n = 0;
+    let mut skipped = 0;
     for pid in pids {
         if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
             continue;
+        }
+        // pid 会复用：先确认这个 pid 现在跑的还是不是我们要关的那个程序。
+        // 读不到 exe（进程刚退出）就跳过，宁可少关一个，不可错杀。
+        match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(p) if p.to_str().map(|s| s == expect_exe).unwrap_or(false) => {}
+            _ if expect_exe.is_empty() => {}
+            _ => {
+                skipped += 1;
+                continue;
+            }
         }
         // 用 kill 命令而不是引 libc：少一个依赖，行为也直白。
         let out = std::process::Command::new("kill")
@@ -35,7 +46,7 @@ fn kill_pids(pids: &[i32]) -> Result<usize, String> {
             n += 1;
         }
     }
-    Ok(n)
+    Ok((n, skipped))
 }
 
 fn main() {
@@ -68,6 +79,19 @@ fn main() {
         .unwrap_or_else(fwcore::platform::current_uid);
 
     let mut be = backend();
+
+    // 提权模式才有资格收拾残留（改 nft / 迁 cgroup 都要 root）。
+    let stale_notice = if be.is_privileged() {
+        fwcore::guard::Guard::recover_if_stale()
+    } else {
+        None
+    };
+    if be.is_privileged() {
+        fwcore::guard::Guard::claim_pid_file();
+    }
+    if let Some(msg) = &stale_notice {
+        eprintln!("{msg}");
+    }
 
     if args.iter().any(|a| a == "--dump-raw") {
         // 排障用：把 ss 解析结果原样打出来，跟 `ss` 的原始输出逐条对账。
@@ -121,7 +145,8 @@ fn main() {
     });
 
     let mut out = std::io::stdout();
-    let mut notice: Option<String> = None;
+    // 首帧把残留清理的结果带给界面，别让用户以为规则凭空消失了
+    let mut notice: Option<String> = stale_notice;
     loop {
         // 先处理命令，再采样，保证「点了阻断」下一帧就生效。
         loop {
@@ -136,7 +161,7 @@ fn main() {
                         Err(e) => notice = Some(format!("阻断失败：{e}")),
                     }
                 }
-                Ok(Cmd::Kill { key }) => {
+                Ok(Cmd::Kill { key, exe }) => {
                     let snap = be.snapshot(my_uid);
                     let pids = snap
                         .apps
@@ -144,9 +169,12 @@ fn main() {
                         .find(|a| a.key == key)
                         .map(|a| a.pids.clone())
                         .unwrap_or_default();
-                    notice = Some(match kill_pids(&pids) {
-                        Ok(0) => "没有可关闭的进程（可能已退出）".to_string(),
-                        Ok(n) => format!("已向 {n} 个进程发送关闭信号"),
+                    notice = Some(match kill_pids(&pids, &exe) {
+                        Ok((0, 0)) => "没有可关闭的进程（可能已退出）".to_string(),
+                        Ok((n, skipped)) if skipped > 0 => {
+                            format!("已关闭 {n} 个进程（{skipped} 个 pid 已易主，跳过）")
+                        }
+                        Ok((n, _)) => format!("已向 {n} 个进程发送关闭信号"),
                         Err(e) => format!("关闭进程失败：{e}"),
                     });
                 }
@@ -182,4 +210,5 @@ fn main() {
 
     // 无论是正常退出还是被关掉，都不留规则在系统里。
     let _ = be.release();
+    fwcore::guard::Guard::release_pid_file();
 }

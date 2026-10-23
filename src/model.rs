@@ -67,7 +67,9 @@ pub enum Cmd {
     /// 解除阻断。
     Unblock { key: String },
     /// 向该应用的进程发送 SIGTERM（关进程）。不可逆，界面侧带二次确认。
-    Kill { key: String },
+    /// `exe` 是发信号前用来核对进程身份的可执行路径：pid 会复用，
+    /// 不核对就可能打死一个刚好占用了同一个 pid 的无关进程。
+    Kill { key: String, exe: String },
     /// 停掉整张拦截表、把所有进程迁回原 cgroup。GUI 关闭时发。
     Release,
     /// 退出。

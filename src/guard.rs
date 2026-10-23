@@ -20,6 +20,9 @@ use std::process::{Command, Stdio};
 pub const TABLE: &str = "fwmon";
 pub const CG_ROOT: &str = "/sys/fs/cgroup/fwmon";
 pub const STATE_FILE: &str = "/var/lib/skynet-firewall/restore.json";
+/// 正在运行的 helper 的 pid。用来区分「残留规则」和「另一个实例正在用」——
+/// 没有这个，第二个实例启动时会把第一个的规则当垃圾清掉。
+pub const PID_FILE: &str = "/var/lib/skynet-firewall/helper.pid";
 
 #[derive(Default)]
 pub struct Guard {
@@ -246,6 +249,54 @@ impl Guard {
         let _ = std::fs::write(STATE_FILE, doc.to_string());
     }
 
+    /// 启动时清理「上次没来得及收拾」的规则。
+    ///
+    /// helper 被 `kill -9` 时没有机会摘表，nft 规则和 cgroup 会留在系统里，
+    /// 被拦的应用会一直断网而界面上看不出来。这里在启动时补一刀。
+    ///
+    /// 必须先看 pid 文件：如果另一个 helper 还活着，规则是它在用的，不能碰。
+    pub fn recover_if_stale() -> Option<String> {
+        if let Ok(text) = std::fs::read_to_string(PID_FILE) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                if pid > 0 && Path::new(&format!("/proc/{pid}")).exists() {
+                    return None; // 有实例在跑，规则是活的
+                }
+            }
+        }
+        let stale = std::fs::read_to_string(STATE_FILE)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .map(|doc| {
+                let count = |k: &str| {
+                    doc.get(k)
+                        .and_then(|v| v.as_object())
+                        .map(|o| o.len())
+                        .unwrap_or(0)
+                };
+                count("blocked") + count("origins")
+            })
+            .unwrap_or(0);
+        if stale == 0 {
+            return None;
+        }
+        match Self::recover_from_disk() {
+            Ok(msg) => Some(format!("上次异常退出，{msg}")),
+            Err(e) => Some(format!("清理残留规则失败：{e}")),
+        }
+    }
+
+    /// 认领 pid 文件；退出时删掉。
+    pub fn claim_pid_file() {
+        if let Some(dir) = Path::new(PID_FILE).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(PID_FILE, std::process::id().to_string());
+    }
+
+    pub fn release_pid_file() {
+        let _ = std::fs::remove_file(PID_FILE);
+    }
+
     /// 独立恢复入口：`fwhelper --release`。给手工收拾残局用。
     pub fn recover_from_disk() -> Result<String, String> {
         let text = std::fs::read_to_string(STATE_FILE).map_err(|e| format!("读不到 {STATE_FILE}：{e}"))?;
@@ -266,6 +317,8 @@ impl Guard {
                 n += 1;
             }
         }
+        // 清空记录：不清的话下次启动还会把它当成残留，反复提示。
+        let _ = std::fs::write(STATE_FILE, r#"{"blocked":{},"origins":{}}"#);
         Ok(format!("已摘掉拦截表，{n} 个进程搬回原 cgroup"))
     }
 }
