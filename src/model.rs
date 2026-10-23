@@ -99,12 +99,14 @@ pub fn human_rate(bps: f64) -> (String, &'static str) {
     }
 }
 
+/// 累计字节。进位用 1000 跟 human_rate 保持一致——同一个界面上两套进位基
+/// （一个 1000 一个 1024）会让人对不上账。
 pub fn human_bytes(b: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = b as f64;
     let mut i = 0;
-    while v >= 1024.0 && i < U.len() - 1 {
-        v /= 1024.0;
+    while v >= 1000.0 && i < U.len() - 1 {
+        v /= 1000.0;
         i += 1;
     }
     if i == 0 {

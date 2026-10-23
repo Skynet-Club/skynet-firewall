@@ -483,11 +483,24 @@ impl Sentinel {
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
-        let (down, up, enter) = ui.input(|i| {
+        let (down, up, enter, jump) = ui.input(|i| {
+            // jump: (方向, 步长) —— Home/End 一次到顶底，PageUp/PageDown 一屏十几行
+            let jump = if i.key_pressed(egui::Key::Home) {
+                Some((-1, 9999))
+            } else if i.key_pressed(egui::Key::End) {
+                Some((1, 9999))
+            } else if i.key_pressed(egui::Key::PageUp) {
+                Some((-1, 10))
+            } else if i.key_pressed(egui::Key::PageDown) {
+                Some((1, 10))
+            } else {
+                None
+            };
             (
                 i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::Enter),
+                jump,
             )
         });
         if enter {
@@ -518,7 +531,7 @@ impl Sentinel {
             }
             return;
         }
-        if !down && !up {
+        if !down && !up && jump.is_none() {
             return;
         }
         let keys: Vec<String> = self.snap.apps.iter().map(|a| a.key.clone()).collect();
@@ -530,10 +543,13 @@ impl Sentinel {
             .as_ref()
             .and_then(|s| keys.iter().position(|k| k == s))
             .unwrap_or(0);
-        let next = if down {
-            (cur + 1).min(keys.len() - 1)
-        } else {
-            cur.saturating_sub(1)
+        let next = match jump {
+            Some((dir, step)) => {
+                let target = cur as i64 + dir as i64 * step as i64;
+                target.clamp(0, keys.len() as i64 - 1) as usize
+            }
+            None if down => (cur + 1).min(keys.len() - 1),
+            None => cur.saturating_sub(1),
         };
         self.selected = Some(keys[next].clone());
         self.user_picked = true;
@@ -900,7 +916,18 @@ impl Sentinel {
                     if row_resp.hovered() && !sel {
                         ui.painter().rect_filled(rect, 0.0, theme::ROW_HOVER);
                     }
-                    if row_resp.clicked() {
+                    let was_clicked = row_resp.clicked();
+                    // 列宽必然截断（长应用名、长厂商、路径），悬停给出完整信息，
+                    // 不然那些省略号后面是什么就永远看不到
+                    row_resp.on_hover_text(format!(
+                        "{}\n{}\n{}\n{} 个进程 · {} 条连接",
+                        app.name,
+                        app.vendor,
+                        short_exe(&app.exe),
+                        app.pids.len(),
+                        app.conns
+                    ));
+                    if was_clicked {
                         clicked_row = Some(app.key.clone());
                     }
 
@@ -1048,19 +1075,7 @@ impl Sentinel {
                 kv(ui, "用户", &format!("{}（uid {}）", app.user, app.uid));
                 kv(ui, "进程", &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)));
                 kv(ui, "连接", &format!("{} 条", app.conns));
-                kv(
-                    ui,
-                    "监听端口",
-                    &if app.listen_ports.is_empty() {
-                        "—".to_string()
-                    } else {
-                        app.listen_ports
-                            .iter()
-                            .map(|p| p.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    },
-                );
+                kv(ui, "监听端口", &ports_detail(&app.listen_ports));
                 kv(ui, "累计上行", &human_bytes(app.total_up));
                 kv(ui, "累计下行", &human_bytes(app.total_down));
 
@@ -1280,8 +1295,9 @@ fn header_row(ui: &mut Ui, wave_w: f32, sort: SortBy) -> Option<SortBy> {
                 clicked = Some(if active { SortBy::Flow } else { target });
             }
             if active {
-                // 排序标记：名字升序画上三角，带宽降序画下三角
-                let mx = if right { px + 6.0 } else { px + w - 18.0 };
+                // 排序标记紧挨着列名：左对齐列放文字右边，右对齐列放文字左边。
+                // 原来右对齐列写成 px + 6，直接画到列外面去了（压到"网络占用"标题上）。
+                let mx = if right { px - 24.0 } else { px + 24.0 };
                 sort_mark(ui.painter(), mx, y, target == SortBy::Name, theme::TEXT);
             }
         }
@@ -1686,6 +1702,19 @@ fn peer_text(peer: &str, max: usize) -> String {
     s
 }
 
+/// 详情卡里的端口：多于 4 个就折叠，否则一串逗号会把整行撑爆。
+fn ports_detail(ports: &[u16]) -> String {
+    if ports.is_empty() {
+        return "—".to_string();
+    }
+    let head: Vec<String> = ports.iter().take(4).map(|p| p.to_string()).collect();
+    if ports.len() <= 4 {
+        head.join(", ")
+    } else {
+        format!("{} 等 {} 个", head.join(", "), ports.len())
+    }
+}
+
 /// 终端行尾的速率：短到只占 6 列。0 显示成 `-`，免得一串 0 晃眼。
 fn rate_short(bps: f64) -> String {
     if bps < 1.0 {
@@ -1929,6 +1958,15 @@ mod tests {
         assert!(matches!(kill_step(Some(&expired), "k1", now), KillStep::Arm(_)));
         // 上膛的是别的应用 → 不能替它开火
         assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
+    }
+
+    /// 端口多了要折叠，否则详情卡那一行被逗号撑爆。
+    #[test]
+    fn ports_detail_folds_long_lists() {
+        assert_eq!(ports_detail(&[]), "—");
+        assert_eq!(ports_detail(&[80]), "80");
+        assert_eq!(ports_detail(&[1, 2, 3, 4]), "1, 2, 3, 4");
+        assert_eq!(ports_detail(&[1, 2, 3, 4, 5]), "1, 2, 3, 4 等 5 个");
     }
 
     /// 行尾速率：短格式不超 6 列，0 显示成 `-`。
