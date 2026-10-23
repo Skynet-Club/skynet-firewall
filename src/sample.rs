@@ -449,6 +449,7 @@ impl Sampler {
             privileged,
             apps,
             error,
+            rule_count: 0,
             notice: None,
         }
     }

@@ -691,14 +691,15 @@ impl Sentinel {
                     filter_chip(ui, "他人", &mut self.only_others);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 拦截数只做统计，不再是按钮：解除拦截在详情卡里逐个做。
-                        let active = self.snap.apps.iter().filter(|a| a.blocked).count();
-                        if active > 0 {
+                        // 统计用「规则数」而不是「当前生效数」：
+                        // 应用没开着时规则还在，数字不该跟着跳。
+                        if self.snap.rule_count > 0 {
                             ui.label(
-                                RichText::new(format!("已拦截 {active}"))
+                                RichText::new(format!("已拦截 {} ", self.snap.rule_count))
                                     .size(11.0)
                                     .color(theme::WARN),
-                            );
+                            )
+                            .on_hover_text("规则存在磁盘上，关掉界面或重启后仍然生效");
                         }
 
                         if !self.snap.privileged && self.snap.error.is_none() {
@@ -1836,6 +1837,7 @@ mod tests {
                 },
             ],
             error: None,
+            rule_count: 0,
             notice: None,
         }
     }

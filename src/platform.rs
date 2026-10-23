@@ -51,6 +51,22 @@ pub mod linux {
     impl Backend for LinuxBackend {
         fn snapshot(&mut self, my_uid: u32) -> Snapshot {
             let mut snap = self.sampler.snapshot(my_uid);
+
+            // 盘上记着、但当前还没生效的规则：应用一出现就立刻拦住。
+            // 这就是「关掉界面/重启机器之后拦截还在」的落地方式。
+            for key in self.guard.pending() {
+                if let Some(a) = snap.apps.iter().find(|a| a.key == key) {
+                    let pids = a.pids.clone();
+                    let conns = a.conn_list.clone();
+                    let _ = self.guard.block(&key, &pids);
+                    self.sampler.set_blocked(&key, true);
+                    self.guard.kill_established(&conns);
+                    if let Some(x) = snap.apps.iter_mut().find(|a| a.key == key) {
+                        x.blocked = true;
+                    }
+                }
+            }
+
             for key in self.guard.blocked_keys() {
                 if let Some(a) = snap.apps.iter().find(|a| a.key == key) {
                     // 进程重启后是新 pid，不在受控 cgroup 里，规则对它不生效。
@@ -62,6 +78,35 @@ pub mod linux {
                     a.blocked = true;
                 }
             }
+            // 有规则但应用当前没在跑：补一条占位行，否则用户看不到这条规则、
+            // 也就没地方去解除它（这是持久化最容易留下的死角）。
+            for key in self.guard.rule_keys() {
+                if snap.apps.iter().any(|a| a.key == key) {
+                    continue;
+                }
+                let (exe, uid) = match key.rsplit_once('#') {
+                    Some((e, u)) => (e.to_string(), u.parse::<u32>().unwrap_or(0)),
+                    None => (key.clone(), 0),
+                };
+                let name = exe
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未知应用")
+                    .to_string();
+                snap.apps.push(crate::model::AppNet {
+                    key: key.clone(),
+                    name,
+                    exe,
+                    vendor: "应用未运行".to_string(),
+                    uid,
+                    user: format!("uid {uid}"),
+                    blocked: true,
+                    ..Default::default()
+                });
+            }
+
+            snap.rule_count = self.guard.rule_count();
             snap
         }
 

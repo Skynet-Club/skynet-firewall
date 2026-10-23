@@ -53,6 +53,10 @@ pub struct Snapshot {
     pub apps: Vec<AppNet>,
     /// 采集出错时告诉界面上的人，而不是静默显示 0。
     pub error: Option<String>,
+    /// 用户设的拦截规则总数（含应用当前没开着的）。界面统计用它，
+    /// 而不是「当前生效的条数」——后者会随应用开关而跳动。
+    #[serde(default)]
+    pub rule_count: usize,
     /// 最近一次拦截操作的结果（成功也报一句）。helper 是 root，
     /// 它失败的原因界面看不到，必须走这条通道回传，否则用户点了没反应。
     pub notice: Option<String>,

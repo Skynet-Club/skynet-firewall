@@ -23,6 +23,9 @@ pub const STATE_FILE: &str = "/var/lib/skynet-firewall/restore.json";
 /// 正在运行的 helper 的 pid。用来区分「残留规则」和「另一个实例正在用」——
 /// 没有这个，第二个实例启动时会把第一个的规则当垃圾清掉。
 pub const PID_FILE: &str = "/var/lib/skynet-firewall/helper.pid";
+/// 用户设的拦截规则（意图）。跟 restore.json 分开：
+/// 那个记的是「崩了以后怎么把进程搬回去」，这个记的是「用户想让谁断网」。
+pub const RULES_FILE: &str = "/var/lib/skynet-firewall/rules.json";
 
 #[derive(Default)]
 pub struct Guard {
@@ -30,11 +33,58 @@ pub struct Guard {
     blocked: HashMap<String, Vec<i32>>,
     /// pid → 原 cgroup 相对路径（如 /user.slice/user-1000.slice/.../app.scope）
     origins: HashMap<i32, String>,
+    /// 用户设的持久规则。应用没开着的时候规则也留着，等它出现再拦。
+    rules: std::collections::HashSet<String>,
 }
 
 impl Guard {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            blocked: HashMap::new(),
+            origins: HashMap::new(),
+            rules: Self::load_rules(),
+        }
+    }
+
+    fn load_rules() -> std::collections::HashSet<String> {
+        std::fs::read_to_string(RULES_FILE)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|doc| doc.get("rules").cloned())
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn save_rules(&self) {
+        if let Some(dir) = Path::new(RULES_FILE).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let list: Vec<&String> = self.rules.iter().collect();
+        let doc = serde_json::json!({ "version": 1, "rules": list });
+        if let Err(e) = std::fs::write(RULES_FILE, doc.to_string()) {
+            // 非特权模式下写不了 /var/lib，不是致命错误，规则只是这次运行有效
+            eprintln!("持久化规则失败：{e}");
+        }
+    }
+
+    /// 盘上所有规则的 key
+    pub fn rule_keys(&self) -> Vec<String> {
+        self.rules.iter().cloned().collect()
+    }
+
+    /// 规则数（用户的意图，不管应用当前有没有在跑）
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// 还等着生效的规则：应用当前没在跑，或者还没被搬进 cgroup
+    pub fn pending(&self) -> Vec<String> {
+        self.rules
+            .iter()
+            .filter(|k| !self.blocked.contains_key(*k))
+            .cloned()
+            .collect()
     }
 
     pub fn is_active(&self) -> bool {
@@ -71,6 +121,9 @@ impl Guard {
             return Err("没有可搬移的进程（进程可能已退出）".into());
         }
         self.blocked.insert(key.to_string(), moved);
+        // 规则落盘：关掉界面、重启机器以后这条拦截还认得回来
+        self.rules.insert(key.to_string());
+        self.save_rules();
         self.persist();
         self.apply()
     }
@@ -78,6 +131,8 @@ impl Guard {
     /// 解除：先摘规则，再把进程搬回原 cgroup。
     pub fn unblock(&mut self, key: &str) -> Result<(), String> {
         let pids = self.blocked.remove(key).unwrap_or_default();
+        self.rules.remove(key);
+        self.save_rules();
         self.apply()?;
         self.restore_pids(&pids);
         self.drop_dir(key);
@@ -85,7 +140,10 @@ impl Guard {
         Ok(())
     }
 
-    /// 全部放行：删表 + 所有人搬回原位。GUI 关闭、总闸关闭、helper 退出都走这里。
+    /// 摘掉当前生效的规则、把进程搬回原位。GUI 关闭、helper 退出走这里。
+    ///
+    /// 注意：**不清 rules**。rules 是「用户想让谁断网」的意图，关一次窗口不该忘掉；
+    /// 下次启动读回来，应用一出现就重新拦住。要取消拦截，只能在界面上逐个解除。
     pub fn release(&mut self) -> Result<(), String> {
         let pids: Vec<i32> = self.blocked.values().flatten().copied().collect();
         let keys: Vec<String> = self.blocked.keys().cloned().collect();
@@ -351,6 +409,27 @@ fn read_cgroup(pid: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 规则集合的语义：新设的规则算「等生效」，生效后不再重复。
+    /// 这里不碰真实文件，只验集合逻辑。
+    #[test]
+    fn rules_track_intent_separately_from_effect() {
+        let mut g = Guard::new();
+        g.rules.clear();
+        g.blocked.clear();
+
+        g.rules.insert("/usr/bin/wechat#1000".to_string());
+        assert_eq!(g.rule_count(), 1);
+        assert_eq!(g.pending().len(), 1, "还没生效的规则应出现在 pending 里");
+
+        // 模拟生效
+        g.blocked.insert("/usr/bin/wechat#1000".to_string(), vec![123]);
+        assert_eq!(g.pending().len(), 0, "生效之后不该再算 pending");
+        assert_eq!(g.rule_count(), 1, "生效与否不影响规则数");
+
+        g.rules.remove("/usr/bin/wechat#1000");
+        assert_eq!(g.rule_count(), 0);
+    }
 
     #[test]
     fn cgroup_name_is_stable_and_path_safe() {
