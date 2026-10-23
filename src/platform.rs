@@ -133,6 +133,19 @@ pub fn backend() -> impl Backend {
     unsupported::UnsupportedBackend
 }
 
+/// 用系统默认浏览器打开网址。失败不报错、不阻塞界面——打不开浏览器
+/// 不是需要打断用户的错误。
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+}
+
 /// 当前进程的 uid。helper 是 root 跑的，所以要靠参数/SESSION 变量知道「谁在看着屏幕」。
 pub fn current_uid() -> u32 {
     std::fs::read_to_string("/proc/self/status")

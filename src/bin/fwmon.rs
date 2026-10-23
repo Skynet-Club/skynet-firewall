@@ -7,11 +7,11 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 720.0])
             .with_min_inner_size([980.0, 520.0])
-            .with_title("天网哨兵"),
+            .with_title("天网哨兵 by Skynet.Club"),
         ..Default::default()
     };
     eframe::run_native(
-        "天网哨兵",
+        "天网哨兵 by Skynet.Club",
         options,
         Box::new(|cc| Ok(Box::new(Sentinel::new(cc)))),
     )

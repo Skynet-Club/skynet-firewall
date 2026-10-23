@@ -7,7 +7,7 @@ use crate::model::{AppNet, Cmd, Conn, Snapshot, human_bytes, human_rate};
 use crate::theme;
 use egui::{
     Align, Align2, Button, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, pos2, vec2,
+    CornerRadius, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -497,7 +497,21 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("天网哨兵").size(14.0).color(theme::TEXT));
+                    ui.label(
+                        RichText::new("天网哨兵")
+                            .size(14.0)
+                            .color(theme::TEXT),
+                    );
+                    ui.label(
+                        RichText::new("by Skynet.Club")
+                            .size(10.5)
+                            .color(theme::FAINT),
+                    );
+                    // 外链图标：手绘，不依赖任何字形（缺口字体里 ↗ 这类符号常常是空框）
+                    if link_icon(ui) {
+                        crate::platform::open_url("https://skynet.club");
+                    }
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new(format!("{} 个应用联网", self.snap.apps.len()))
                             .size(11.0)
@@ -1282,6 +1296,29 @@ fn kill_step(armed: Option<&(String, std::time::Instant)>, key: &str, now: std::
         Some((k, until)) if k == key && *until > now => KillStep::Fire,
         _ => KillStep::Arm(now + std::time::Duration::from_secs(3)),
     }
+}
+
+/// 手绘的外链图标：一个方框 + 一支指到框外的箭头。
+/// 不用 `↗` 之类字符——CJK 字体里这些符号宽度和字形都不稳，容易变成空框。
+/// 返回是否被点。
+fn link_icon(ui: &mut Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+    let c = if resp.hovered() { theme::TEXT } else { theme::FAINT };
+    let stroke = Stroke::new(1.2, c);
+    let p = ui.painter();
+    // 框：右下留出箭头的缺口
+    let box_rect = Rect::from_min_max(
+        pos2(rect.left() + 2.0, rect.top() + 6.0),
+        pos2(rect.right() - 6.0, rect.bottom() - 2.0),
+    );
+    p.rect_stroke(box_rect, CornerRadius::same(1), stroke, StrokeKind::Inside);
+    // 箭头：从左下到右上，带两撇箭头头部
+    let tail = pos2(box_rect.center().x, box_rect.center().y);
+    let head = pos2(rect.right() - 2.0, rect.top() + 2.0);
+    p.line_segment([tail, head], stroke);
+    p.line_segment([head, pos2(head.x - 4.5, head.y)], stroke);
+    p.line_segment([head, pos2(head.x, head.y + 4.5)], stroke);
+    resp.on_hover_text("打开 skynet.club").clicked()
 }
 
 /// 一行是否通过筛选。q 已转小写；空 q 表示不按关键词筛。
