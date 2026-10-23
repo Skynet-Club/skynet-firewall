@@ -432,6 +432,11 @@ impl Sentinel {
     }
 
     fn handle_keys(&mut self, ui: &mut Ui) {
+        // 搜索框有焦点时一个快捷键都不接。
+        // 否则在搜索框里按回车会直接拦掉当前选中的应用——用户只是想确认输入。
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
         let (down, up, enter) = ui.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowDown),
@@ -442,8 +447,27 @@ impl Sentinel {
         if enter {
             // 回车与点开关走同一段逻辑，两处行为不会走偏。
             if let Some(sel) = self.selected.clone() {
-                if let Some(app) = self.snap.apps.iter().find(|a| a.key == sel).cloned() {
-                    self.toggle_block(&app);
+                let q = self.query.trim().to_lowercase();
+                let visible = self
+                    .snap
+                    .apps
+                    .iter()
+                    .find(|a| a.key == sel)
+                    .map(|a| matches_filter(a, &q, self.only_active, self.only_others));
+                match visible {
+                    // 选中的行被搜索筛掉了就别动手：眼睛看不见的东西不该被拦。
+                    Some(false) => {
+                        self.notice =
+                            Some(("选中的行已被筛掉，先选中看得见的行".into(), theme::WARN));
+                    }
+                    Some(true) => {
+                        if let Some(app) =
+                            self.snap.apps.iter().find(|a| a.key == sel).cloned()
+                        {
+                            self.toggle_block(&app);
+                        }
+                    }
+                    None => {}
                 }
             }
             return;
@@ -665,12 +689,28 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // 一律截断：长错误消息曾经会把右边那组方向控件挤掉
                     if let Some((msg, color)) = &self.notice {
-                        ui.label(RichText::new(msg).size(11.0).color(*color));
+                        ui.add(
+                            egui::Label::new(RichText::new(msg).size(11.0).color(*color))
+                                .truncate(),
+                        );
                     } else if let Some(err) = &self.snap.error {
-                        ui.label(RichText::new(format!("采集异常：{err}")).size(11.0).color(theme::DANGER));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("采集异常：{err}"))
+                                    .size(11.0)
+                                    .color(theme::DANGER),
+                            )
+                            .truncate(),
+                        );
                     } else {
-                        ui.label(RichText::new(&self.status).size(11.0).color(theme::FAINT));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&self.status).size(11.0).color(theme::FAINT),
+                            )
+                            .truncate(),
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // 两组控件之间的间距：默认 8px 的基础上加 0.6 倍 → 12.8px
@@ -1745,6 +1785,28 @@ mod tests {
         assert!(matches!(kill_step(Some(&expired), "k1", now), KillStep::Arm(_)));
         // 上膛的是别的应用 → 不能替它开火
         assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
+    }
+
+    /// 回归：选中的行被搜索筛掉后按回车，不能去拦那个看不见的应用。
+    #[test]
+    fn enter_does_not_act_on_filtered_out_row() {
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(snapshot(false));
+        frame(&ctx, &mut s, vec![]);
+        // 选中 k1（curl），然后把搜索词设成只匹配 sshd
+        s.selected = Some("k1".into());
+        s.user_picked = true;
+        s.query = "sshd".into();
+        let ev = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(&ctx, &mut s, vec![ev]);
+        let (msg, _) = s.notice.clone().expect("应给出「已被筛掉」的提示");
+        assert!(msg.contains("筛掉"), "提示内容不对：{msg}");
     }
 
     /// 筛选：关键词打名字/厂商/用户三处，两个开关各管一档。
