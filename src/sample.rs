@@ -345,7 +345,17 @@ impl Sampler {
                     .vendors
                     .get(&exe)
                     .map(|s| s.to_string())
-                    .unwrap_or_else(|| if exe.is_empty() { "需要授权才能识别".into() } else { "未知".into() }),
+                    .unwrap_or_else(|| {
+                        if !exe.is_empty() {
+                            "未知".into()
+                        } else if privileged {
+                            // 已经是 root 了还读不到，那是进程刚退出或内核线程，
+                            // 说「需要授权」会把原因指错。
+                            "读不到进程信息".into()
+                        } else {
+                            "需要授权才能识别".into()
+                        }
+                    }),
                 uid: c.uid,
                 user: self
                     .users

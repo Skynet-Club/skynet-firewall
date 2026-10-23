@@ -31,11 +31,11 @@ const C_SW: f32 = 60.0;
 const PAD_L: f32 = 10.0;
 const ROW_H: f32 = 32.0;
 
-// 总览右上角三段的固定槽宽。数值位数变化只在槽内伸缩，槽本身不动——
-// 拼成一整句的话，刷新时字会跟着数字一起左右飘。
-const SLOT_PEAK: f32 = 134.0;
-const SLOT_RATE: f32 = 110.0;
-const SLOT_GAP: f32 = 12.0;
+// 总览右端的读数块：竖排三行，宽高都写死。
+// 宽度固定 = 图标那一列和数值右端都不会随数字位数移动；高度固定 = 三行永远在同一处。
+const RATE_BLOCK_W: f32 = 104.0;
+const RATE_LINE_H: f32 = 13.0;
+/// 单位区固定宽度：B/s 与 MB/s 都占这么宽，换单位时数字不会被推走。
 const SLOT_UNIT: f32 = 30.0;
 
 /// 除波形外的固定占位。
@@ -498,29 +498,22 @@ impl Sentinel {
             theme::FAINT,
         );
 
-        // 三段文字各占固定槽位，从右往左排：峰值 / 下行 / 上行。
-        // 拼成一整句的话，数值从 "9.9 KB/s" 变成 "10.80 MB/s" 会把整句往左推，
-        // 每次刷新字都在飘。分槽位后只有槽内数值自己伸缩，槽本身不动。
-        let y = rect.top() + 12.0;
-        let right = rect.right() - 10.0;
-        let half = 7.0;
-        let peak_seg = Rect::from_min_max(pos2(right - SLOT_PEAK, y - half), pos2(right, y + half));
-        let down_right = peak_seg.left() - SLOT_GAP;
-        let down_seg =
-            Rect::from_min_max(pos2(down_right - SLOT_RATE, y - half), pos2(down_right, y + half));
-        let up_right = down_seg.left() - SLOT_GAP;
-        let up_seg =
-            Rect::from_min_max(pos2(up_right - SLOT_RATE, y - half), pos2(up_right, y + half));
-
-        // 颜色跟着曲线走：上行蓝、下行绿，箭头、数字、单位同一色，一眼对得上图。
-        rate_slot(&p, up_seg, "↑", cur_up, theme::ACCENT);
-        rate_slot(&p, down_seg, "↓", cur_down, theme::OK);
+        // 速率读数竖排三行，贴在波形右端：横排三列太占宽度，还得靠大间距分隔。
+        // 竖排后图标左对齐成一竖列，数值右对齐成一竖列，两列都稳。
+        let block = Rect::from_min_max(
+            pos2(rect.right() - 10.0 - RATE_BLOCK_W, rect.top() + 6.0),
+            pos2(rect.right() - 10.0, rect.top() + 6.0 + RATE_LINE_H * 3.0),
+        );
+        // 颜色跟着曲线走：上行蓝、下行绿，图标、数字、单位同一色，一眼对得上图。
+        rate_line(&p, block, 0, "↑", cur_up, theme::ACCENT);
+        rate_line(&p, block, 1, "↓", cur_down, theme::OK);
         // 峰值没有方向，保持中性灰。
-        rate_slot(&p, peak_seg, "峰值", peak_down.max(peak_up), theme::FAINT);
+        rate_line(&p, block, 2, "峰值", peak_down.max(peak_up), theme::FAINT);
 
+        // 波形右边给读数块让位，两者水平不重叠，纵向可以共用高度。
         let chart = Rect::from_min_max(
             pos2(rect.left() + 10.0, rect.top() + 22.0),
-            pos2(rect.right() - 10.0, rect.bottom() - 8.0),
+            pos2(block.left() - 10.0, rect.bottom() - 8.0),
         );
         if self.total.up.len() < 10 {
             p.text(
@@ -874,7 +867,7 @@ fn header_row(ui: &mut Ui, wave_w: f32) {
     }
     let _ = wave_w;
     ui.painter().text(
-        pos2(x + 4.0, y),
+        pos2(x + 12.0, y),
         Align2::LEFT_CENTER,
         "网络占用（近 1 分钟）",
         FontId::proportional(10.5),
@@ -947,29 +940,28 @@ fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64]) {
     }
 }
 
-/// 在固定槽位里画「标签 … 数值 单位」。
+/// 读数块里的一行：图标贴左、数值右对齐到单位区左侧、单位贴右端。
 ///
-/// 数值右对齐到单位区左侧、单位左对齐贴槽右端：单位从 B/s 换成 MB/s 时
-/// 宽度不变（SLOT_UNIT 固定），数字就不会被推着走。
-fn rate_slot(p: &egui::Painter, seg: Rect, label: &str, bps: f64, color: Color32) {
+/// 三行共用同一块矩形，图标自然对齐成一竖列，数值右端也对齐成一竖列。
+fn rate_line(p: &egui::Painter, block: Rect, row: usize, label: &str, bps: f64, color: Color32) {
     let (v, u) = human_rate(bps);
-    let cy = seg.center().y;
+    let cy = block.top() + RATE_LINE_H * (row as f32 + 0.5);
     p.text(
-        pos2(seg.left(), cy),
+        pos2(block.left(), cy),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(10.5),
         color,
     );
     p.text(
-        pos2(seg.right() - SLOT_UNIT, cy),
+        pos2(block.right() - SLOT_UNIT, cy),
         Align2::RIGHT_CENTER,
         v,
         FontId::monospace(10.5),
         color,
     );
     p.text(
-        pos2(seg.right() - SLOT_UNIT + 3.0, cy),
+        pos2(block.right() - SLOT_UNIT + 3.0, cy),
         Align2::LEFT_CENTER,
         u,
         FontId::monospace(10.5),
@@ -1242,28 +1234,28 @@ mod tests {
         assert!(s.waves.contains_key("k2"));
     }
 
-    /// 三段固定槽位必须塞得进最窄的列表宽度（最小窗口 980 − 详情面板 300 − 边距）。
+    /// 读数块只占右端一窄条，不能把波形挤没。
     #[test]
-    fn rate_slots_fit_the_narrowest_list() {
-        let need = SLOT_PEAK + SLOT_RATE * 2.0 + SLOT_GAP * 2.0;
-        let title = 120.0; // 左上「全机流量 · 近 1 分钟」大致占位
-        let narrow = 980.0 - 300.0 - 20.0;
+    fn rate_block_leaves_room_for_the_chart() {
+        let narrow = 980.0 - 300.0 - 20.0; // 最小窗口 − 详情面板 − 边距
         assert!(
-            need + title < narrow,
-            "三段 {need}px + 标题 {title}px 塞不进 {narrow}px"
+            RATE_BLOCK_W + 120.0 < narrow,
+            "读数块 {RATE_BLOCK_W}px 挤掉太多波形（可用 {narrow}px）"
         );
     }
 
-    /// 最长的一串数字+单位也要留在槽内，否则会压到隔壁槽。
+    /// 最长的一行（标签 + 数字 + 单位）必须塞进块宽，否则会压到波形上。
     #[test]
-    fn rate_text_fits_inside_its_slot() {
-        // 10.5px 等宽字约 6.3px/字符
-        let (v, u) = human_rate(999_990_000.0);
-        let w = (v.chars().count() + u.chars().count()) as f32 * 6.3;
+    fn longest_rate_line_fits_the_block() {
+        let label = 21.0; // 「峰值」两个中文字
+        let number = 6.0 * 6.3; // "999.99" 六位，10.5px 等宽约 6.3px/字符
+        let need = label + number + SLOT_UNIT;
         assert!(
-            w <= SLOT_RATE - SLOT_UNIT + 2.0 || w < SLOT_RATE,
-            "数字 {v} {u} 宽 {w}px，超出槽宽 {SLOT_RATE}px"
+            need <= RATE_BLOCK_W,
+            "最长一行要 {need}px，块宽只有 {RATE_BLOCK_W}px"
         );
+        let (v, u) = human_rate(999_990_000.0);
+        assert_eq!((v.as_str(), u), ("999.99", "MB/s"));
     }
 
     /// 多端口只显示第一个 + 计数，不能出现「5672 25…」这种看起来像端口 25 的东西。
