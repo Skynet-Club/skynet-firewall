@@ -673,6 +673,8 @@ impl Sentinel {
                         ui.label(RichText::new(&self.status).size(11.0).color(theme::FAINT));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // 两组控件之间的间距：默认 8px 的基础上加 0.6 倍 → 12.8px
+                        ui.spacing_mut().item_spacing.x = 8.0 * 1.6;
                         // 从右往左排：先加的贴最右
                         if dir_chip(ui, "下行", self.conn_sort == ConnSort::Down, theme::OK) {
                             self.conn_sort = ConnSort::Down;
