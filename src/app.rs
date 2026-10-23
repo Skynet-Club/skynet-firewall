@@ -653,10 +653,15 @@ impl Sentinel {
     fn bottom_bar(&mut self, ui: &mut Ui) {
         egui::Panel::bottom("status")
             .exact_size(28.0)
+            // 右边距取 12：和右侧详情卡的 inner_margin(12) 一致，
+            // 底栏最右边的方向控件才会和上面 terminal 窗体的右边框落在同一条竖线上。
             .frame(
-                Frame::NONE
-                    .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(14, 4)),
+                Frame::NONE.fill(theme::BG).inner_margin(Margin {
+                    left: 14,
+                    right: 12,
+                    top: 4,
+                    bottom: 4,
+                }),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1446,34 +1451,35 @@ fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
 /// 灯：该方向有流量时是亮的绿，没流量时压到 25%——数据一来一回，灯自然在闪。
 /// 文字：当前终端按这个方向排时满亮，否则淡一档。
 fn dir_chip(ui: &mut Ui, label: &str, has_data: bool, selected: bool, color: Color32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(62.0, 16.0), Sense::click());
+    let font = FontId::proportional(10.5);
+    // 先量文字宽度：控件按「灯 + 文字」的实际宽度分配，
+    // 文字右端才能真的贴住控件右边界（写死宽度的话右边会留一截空白，
+    // 看着就跟上面的 terminal 窗体对不齐了）。
+    let tw = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), color)
+        .size()
+        .x;
+    let (rect, resp) = ui.allocate_exact_size(vec2(tw + 13.0, 16.0), Sense::click());
     let p = ui.painter();
     let cy = rect.center().y;
-    // 灯
+    // 灯：有数据亮、没数据压到 25%
     let lamp = if has_data {
         theme::OK
     } else {
         theme::OK.gamma_multiply(0.25)
     };
     p.circle_filled(pos2(rect.left() + 3.0, cy), 2.6, lamp);
-    // 文字
-    let fg = if selected { color } else { color.gamma_multiply(0.55) };
-    p.text(
-        pos2(rect.left() + 10.0, cy),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(10.5),
-        fg,
-    );
+    // 文字右对齐到控件右边
+    let fg = if selected || resp.hovered() {
+        color
+    } else {
+        color.gamma_multiply(0.55)
+    };
+    let g = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    p.galley(pos2(rect.right() - tw, cy - g.size().y / 2.0), g, fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.text(
-            pos2(rect.left() + 10.0, cy),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(10.5),
-            color,
-        );
     }
     resp.on_hover_text("按这个方向排序").clicked()
 }
