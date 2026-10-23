@@ -957,6 +957,9 @@ fn rate_line(p: &egui::Painter, block: Rect, row: usize, label: &str, bps: f64, 
         FontId::proportional(10.5),
         color,
     );
+    // 数值右端、单位右端各自对齐到固定竖线。
+    // 单位若是左对齐，"B/s"(3 字符) 和 "MB/s"(4 字符) 会让整行右端差一个字符宽，
+    // 三行看着就参差——所以要两边都往右顶。
     p.text(
         pos2(block.right() - SLOT_UNIT, cy),
         Align2::RIGHT_CENTER,
@@ -965,8 +968,8 @@ fn rate_line(p: &egui::Painter, block: Rect, row: usize, label: &str, bps: f64, 
         color,
     );
     p.text(
-        pos2(block.right() - SLOT_UNIT + 3.0, cy),
-        Align2::LEFT_CENTER,
+        pos2(block.right(), cy),
+        Align2::RIGHT_CENTER,
         u,
         FontId::monospace(10.5),
         color,
@@ -1246,6 +1249,18 @@ mod tests {
             RATE_BLOCK_W + 120.0 < narrow,
             "读数块 {RATE_BLOCK_W}px 挤掉太多波形（可用 {narrow}px）"
         );
+    }
+
+    /// 单位有 B/s、KB/s、MB/s 三种宽度，都必须在固定列里放得下。
+    #[test]
+    fn every_unit_fits_the_fixed_column() {
+        for u in ["B/s", "KB/s", "MB/s", "GB/s"] {
+            let w = u.chars().count() as f32 * 6.3; // 10.5px 等宽约 6.3px/字符
+            assert!(
+                w <= SLOT_UNIT - 2.0,
+                "单位 {u} 宽 {w}px，固定列只有 {SLOT_UNIT}px"
+            );
+        }
     }
 
     /// 最长的一行（标签 + 数字 + 单位）必须塞进块宽，否则会压到波形上。
