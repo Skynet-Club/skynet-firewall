@@ -1587,8 +1587,12 @@ mod tests {
         let ctx = egui::Context::default();
         let mut s = Sentinel::for_test(snapshot(false));
         frame(&ctx, &mut s, vec![]);
-        // 第二行：顶栏 46 + 总览 96 + 间距 6 + 表头 24 + 行高 32 * 1.5
-        let pos = pos2(300.0, 46.0 + 96.0 + 6.0 + 24.0 + 32.0 * 1.5);
+        // 第二行的中心：标题栏 34 + 工具栏 46 + 总览 96 + 间距 6 + 表头 24 + 行高 32 * 1.5。
+        // 这几段高度都是写死的常量，改布局时必须同步改这里。
+        let pos = pos2(
+            300.0,
+            34.0 + 46.0 + 96.0 + 6.0 + 24.0 + 32.0 * 1.5,
+        );
         let btn = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
