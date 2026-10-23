@@ -18,6 +18,33 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const TABLE: &str = "fwmon";
+
+/// 高危端口：远程控制类、明文老协议、老式文件共享。
+/// 命中就在界面预警，并且默认在 input 链把它们的新连接挡掉。
+///
+/// 刻意**不含 22(SSH)**：这台机器靠它管理，误拦一次就得走到机器前。
+/// 也不含 80/443 这类正常服务端口。
+pub const HIGH_RISK_PORTS: &[(u16, &str)] = &[
+    (3389, "RDP 远程桌面"),
+    (5900, "VNC 远程桌面"),
+    (5901, "VNC 远程桌面"),
+    (5938, "TeamViewer"),
+    (4899, "Radmin"),
+    (23, "Telnet（明文）"),
+    (445, "SMB 文件共享"),
+    (135, "Windows RPC"),
+    (139, "NetBIOS"),
+    (512, "rexec（明文）"),
+    (513, "rlogin（明文）"),
+];
+
+/// 这个端口是不是高危，命中返回中文说明。
+pub fn high_risk_label(port: u16) -> Option<&'static str> {
+    HIGH_RISK_PORTS
+        .iter()
+        .find(|(p, _)| *p == port)
+        .map(|(_, label)| *label)
+}
 pub const CG_ROOT: &str = "/sys/fs/cgroup/fwmon";
 pub const STATE_FILE: &str = "/var/lib/skynet-firewall/restore.json";
 /// 正在运行的 helper 的 pid。用来区分「残留规则」和「另一个实例正在用」——
@@ -35,6 +62,8 @@ pub struct Guard {
     origins: HashMap<i32, String>,
     /// 用户设的持久规则。应用没开着的时候规则也留着，等它出现再拦。
     rules: std::collections::HashSet<String>,
+    /// 高危端口防护。默认开：这是「默认拦截」的那一半。
+    high_risk_guard: bool,
 }
 
 impl Guard {
@@ -43,6 +72,7 @@ impl Guard {
             blocked: HashMap::new(),
             origins: HashMap::new(),
             rules: Self::load_rules(),
+            high_risk_guard: true,
         }
     }
 
@@ -66,6 +96,16 @@ impl Guard {
             // 非特权模式下写不了 /var/lib，不是致命错误，规则只是这次运行有效
             eprintln!("持久化规则失败：{e}");
         }
+    }
+
+    pub fn high_risk_guard(&self) -> bool {
+        self.high_risk_guard
+    }
+
+    /// 开关高危端口防护。改完立刻重写表，不等下一次快照。
+    pub fn set_high_risk_guard(&mut self, on: bool) -> Result<(), String> {
+        self.high_risk_guard = on;
+        self.apply()
     }
 
     /// 盘上所有规则的 key
@@ -253,12 +293,47 @@ impl Guard {
         // 先删旧表（不存在就忽略），避免重复规则堆积。
         let _ = Command::new("nft").args(["delete", "table", "inet", TABLE]).output();
 
-        if self.blocked.is_empty() {
+        let script = self.build_script();
+        if script.is_empty() {
             return Ok(());
+        }
+
+        let mut child = Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 nft 失败：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin
+                .write_all(script.as_bytes())
+                .map_err(|e| format!("写入 nft 脚本失败：{e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("等待 nft 失败：{e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "nft 拒绝了规则：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    /// 生成要交给 nft 的脚本。空字符串表示「什么都不用建」。
+    fn build_script(&self) -> String {
+        // 没有任何要挡的东西（既没有应用规则、高危防护也关着）就不建表
+        if self.blocked.is_empty() && !self.high_risk_guard {
+            return String::new();
         }
 
         let mut script = String::new();
         script.push_str(&format!("table inet {TABLE} {{\n"));
+
+        // 出站：按 cgroup 挡掉个别应用的全部流量
         script.push_str("  chain out {\n");
         script.push_str("    type filter hook output priority 0; policy accept;\n");
         for key in self.blocked.keys() {
@@ -268,31 +343,24 @@ impl Guard {
                 cg_name(key)
             ));
         }
-        script.push_str("  }\n}\n");
+        script.push_str("  }\n");
 
-        let mut child = Command::new("nft")
-            .arg("-f")
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("无法执行 nft：{e}"))?;
-        {
-            use std::io::Write;
-            let stdin = child.stdin.as_mut().ok_or("nft stdin 不可用")?;
-            stdin
-                .write_all(script.as_bytes())
-                .map_err(|e| format!("写 nft 脚本失败：{e}"))?;
-        }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!(
-                "nft 应用失败：{}",
-                String::from_utf8_lossy(&out.stderr).trim()
+        // 入站：挡高危端口的新连接。
+        // 这里只能按端口、不能按进程——nft 的 socket 表达式只在 output 链有意义，
+        // 入站方向的包根本没有"本机哪个 socket 在收"这个上下文。
+        if self.high_risk_guard {
+            let ports: Vec<String> = HIGH_RISK_PORTS.iter().map(|(p, _)| p.to_string()).collect();
+            script.push_str("  chain in {\n");
+            script.push_str("    type filter hook input priority 0; policy accept;\n");
+            script.push_str(&format!(
+                "    tcp dport {{ {} }} ct state new drop\n",
+                ports.join(", ")
             ));
+            script.push_str("  }\n");
         }
-        Ok(())
+
+        script.push_str("}\n");
+        script
     }
 
     /// 落盘恢复信息。helper 崩了以后有人能照这份文件把进程搬回去。
@@ -409,6 +477,38 @@ fn read_cgroup(pid: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 高危端口清单：远程控制/明文类要命中，SSH 和正常服务不能误伤。
+    #[test]
+    fn high_risk_port_list_is_sane() {
+        assert!(high_risk_label(3389).is_some(), "RDP 必须算高危");
+        assert!(high_risk_label(5900).is_some(), "VNC 必须算高危");
+        assert!(high_risk_label(23).is_some(), "Telnet 必须算高危");
+        // 22 是这台机器的管理通道，误拦就得走到机器跟前
+        assert!(high_risk_label(22).is_none(), "SSH 不能列入");
+        assert!(high_risk_label(80).is_none());
+        assert!(high_risk_label(443).is_none());
+    }
+
+    /// 高危防护开着时，脚本里必须有 input 链；关掉就只剩 output。
+    #[test]
+    fn script_builds_input_chain_for_high_risk_ports() {
+        let mut g = Guard::new();
+        g.blocked.clear();
+        g.rules.clear();
+
+        g.high_risk_guard = true;
+        let on = g.build_script();
+        assert!(on.contains("hook input"), "开着必须有 input 链:\n{on}");
+        assert!(on.contains("3389"), "3389 要在拦截列表里:\n{on}");
+        assert!(on.contains("ct state new"), "只挡新建连接，别掐已有的:\n{on}");
+        assert!(!on.contains(" 22,"), "不能把 SSH 挡了:\n{on}");
+        println!("---SCRIPT---\n{on}---END---");
+
+        // 关掉之后，没有应用规则就完全不该建表
+        g.high_risk_guard = false;
+        assert!(g.build_script().is_empty(), "关掉且无应用规则时不该建表");
+    }
 
     /// 规则集合的语义：新设的规则算「等生效」，生效后不再重复。
     /// 这里不碰真实文件，只验集合逻辑。

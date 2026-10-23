@@ -449,6 +449,7 @@ impl Sampler {
             privileged,
             apps,
             error,
+            high_risk_guard: false,
             rule_count: 0,
             notice: None,
         }

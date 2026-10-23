@@ -93,6 +93,17 @@ fn main() {
         eprintln!("{msg}");
     }
 
+    // 高危端口防护默认就是开的，这里把它真正落到 nft 上。
+    // 没权限时会失败——不能让界面显示「开」而实际什么都没做。
+    let guard_notice = if be.high_risk_guard() {
+        match be.set_high_risk_guard(true) {
+            Ok(()) => None,
+            Err(e) => Some(format!("高危端口防护未生效：{e}")),
+        }
+    } else {
+        None
+    };
+
     if args.iter().any(|a| a == "--dump-raw") {
         // 排障用：把 ss 解析结果原样打出来，跟 `ss` 的原始输出逐条对账。
         let out = std::process::Command::new("ss")
@@ -146,7 +157,8 @@ fn main() {
 
     let mut out = std::io::stdout();
     // 首帧把残留清理的结果带给界面，别让用户以为规则凭空消失了
-    let mut notice: Option<String> = stale_notice;
+    // 残留清理的提示优先，其次才是高危防护没生效的提示
+    let mut notice: Option<String> = stale_notice.or(guard_notice);
     loop {
         // 先处理命令，再采样，保证「点了阻断」下一帧就生效。
         loop {
@@ -182,6 +194,18 @@ fn main() {
                     notice = Some(match be.unblock(&key) {
                         Ok(()) => "已解除阻断".to_string(),
                         Err(e) => format!("解除失败：{e}"),
+                    });
+                }
+                Ok(Cmd::SetGuard { on }) => {
+                    notice = Some(match be.set_high_risk_guard(on) {
+                        Ok(()) => {
+                            if on {
+                                "高危端口防护已开启（入站新连接会被挡）".to_string()
+                            } else {
+                                "高危端口防护已关闭".to_string()
+                            }
+                        }
+                        Err(e) => format!("切换高危端口防护失败：{e}"),
                     });
                 }
                 Ok(Cmd::Release) => {

@@ -691,6 +691,57 @@ impl Sentinel {
                     filter_chip(ui, "他人", &mut self.only_others);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // 高危端口：谁在监听、防护开没开
+                        let risky: Vec<(u16, &'static str)> = self
+                            .snap
+                            .apps
+                            .iter()
+                            .flat_map(|a| {
+                                a.listen_ports.iter().filter_map(|p| {
+                                    crate::guard::high_risk_label(*p).map(|l| (*p, l))
+                                })
+                            })
+                            .collect();
+                        if !risky.is_empty() {
+                            let detail: String = risky
+                                .iter()
+                                .map(|(p, l)| format!("{p} · {l}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.label(
+                                RichText::new(format!("高危端口 {}", risky.len()))
+                                    .size(11.0)
+                                    .color(theme::DANGER),
+                            )
+                            .on_hover_text(format!("本机正在监听：\n{detail}"));
+                            ui.add_space(8.0);
+                        }
+                        // 开关状态要如实：没 root 权限时规则根本写不进 nft，
+                        // 这时候显示「开」就是骗人
+                        let guard_on = self.snap.high_risk_guard;
+                        let (glabel, gcolor) = if !guard_on {
+                            ("高危防护 关", theme::FAINT)
+                        } else if self.snap.privileged {
+                            ("高危防护 开", theme::OK)
+                        } else {
+                            ("高危防护 需授权", theme::WARN)
+                        };
+                        if ui
+                            .add(
+                                Button::new(RichText::new(glabel).size(10.5).color(gcolor))
+                                    .fill(theme::FIELD)
+                                    .min_size(vec2(96.0, 20.0)),
+                            )
+                            .on_hover_text(
+                                "开启时在入站方向挡掉 3389/5900/5938/23/445 等端口的\n\
+                                 新建连接（已建立的连接不受影响）。按端口挡，不分进程。",
+                            )
+                            .clicked()
+                        {
+                            self.send(Cmd::SetGuard { on: !guard_on });
+                        }
+                        ui.add_space(8.0);
+
                         // 统计用「规则数」而不是「当前生效数」：
                         // 应用没开着时规则还在，数字不该跟着跳。
                         if self.snap.rule_count > 0 {
@@ -944,16 +995,19 @@ impl Sentinel {
                         );
                     }
                     let name_x = if app.mine { x } else { x + 10.0 };
-                    cell_text(
-                        ui,
-                        name_x,
-                        y,
-                        C_NAME - 14.0,
-                        &app.name,
-                        if app.blocked { theme::FAINT } else { theme::TEXT },
-                        false,
-                        12.0,
-                    );
+                    // 监听高危端口的应用名字用警示色，扫一眼就能挑出来
+                    let has_risk = app
+                        .listen_ports
+                        .iter()
+                        .any(|p| crate::guard::high_risk_label(*p).is_some());
+                    let name_color = if app.blocked {
+                        theme::FAINT
+                    } else if has_risk {
+                        theme::DANGER
+                    } else {
+                        theme::TEXT
+                    };
+                    cell_text(ui, name_x, y, C_NAME - 14.0, &app.name, name_color, false, 12.0);
                     x += C_NAME;
 
                     cell_text(ui, x, y, C_VENDOR - 8.0, &app.vendor, theme::DIM, false, 11.5);
@@ -1077,6 +1131,21 @@ impl Sentinel {
                 kv(ui, "进程", &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)));
                 kv(ui, "连接", &format!("{} 条", app.conns));
                 kv(ui, "监听端口", &ports_detail(&app.listen_ports));
+                let risky: Vec<String> = app
+                    .listen_ports
+                    .iter()
+                    .filter_map(|p| crate::guard::high_risk_label(*p).map(|l| format!("{p} · {l}")))
+                    .collect();
+                if !risky.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("高危端口")
+                                .size(11.0)
+                                .color(theme::DANGER),
+                        );
+                        ui.label(RichText::new(risky.join("、")).size(11.0).color(theme::DANGER));
+                    });
+                }
                 kv(ui, "累计上行", &human_bytes(app.total_up));
                 kv(ui, "累计下行", &human_bytes(app.total_down));
 
@@ -1837,6 +1906,7 @@ mod tests {
                 },
             ],
             error: None,
+            high_risk_guard: true,
             rule_count: 0,
             notice: None,
         }

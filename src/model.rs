@@ -53,6 +53,9 @@ pub struct Snapshot {
     pub apps: Vec<AppNet>,
     /// 采集出错时告诉界面上的人，而不是静默显示 0。
     pub error: Option<String>,
+    /// 高危端口防护是否开着
+    #[serde(default)]
+    pub high_risk_guard: bool,
     /// 用户设的拦截规则总数（含应用当前没开着的）。界面统计用它，
     /// 而不是「当前生效的条数」——后者会随应用开关而跳动。
     #[serde(default)]
@@ -74,6 +77,8 @@ pub enum Cmd {
     /// `exe` 是发信号前用来核对进程身份的可执行路径：pid 会复用，
     /// 不核对就可能打死一个刚好占用了同一个 pid 的无关进程。
     Kill { key: String, exe: String },
+    /// 开关高危端口防护（input 链上挡 3389/5900 那批端口的新连接）。
+    SetGuard { on: bool },
     /// 停掉整张拦截表、把所有进程迁回原 cgroup。GUI 关闭时发。
     Release,
     /// 退出。

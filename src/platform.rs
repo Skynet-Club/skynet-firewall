@@ -19,6 +19,8 @@ pub trait Backend {
     fn block(&mut self, key: &str, pids: &[i32], conns: &[Conn]) -> Result<(), String>;
     fn unblock(&mut self, key: &str) -> Result<(), String>;
     fn release(&mut self) -> Result<(), String>;
+    fn set_high_risk_guard(&mut self, on: bool) -> Result<(), String>;
+    fn high_risk_guard(&self) -> bool;
 }
 
 #[cfg(target_os = "linux")]
@@ -107,6 +109,7 @@ pub mod linux {
             }
 
             snap.rule_count = self.guard.rule_count();
+            snap.high_risk_guard = self.guard.high_risk_guard();
             snap
         }
 
@@ -131,6 +134,14 @@ pub mod linux {
 
         fn release(&mut self) -> Result<(), String> {
             self.guard.release()
+        }
+
+        fn set_high_risk_guard(&mut self, on: bool) -> Result<(), String> {
+            self.guard.set_high_risk_guard(on)
+        }
+
+        fn high_risk_guard(&self) -> bool {
+            self.guard.high_risk_guard()
         }
     }
 }
@@ -164,6 +175,12 @@ pub mod unsupported {
         }
         fn release(&mut self) -> Result<(), String> {
             Ok(())
+        }
+        fn set_high_risk_guard(&mut self, _on: bool) -> Result<(), String> {
+            Err("当前平台还没实现拦截后端".into())
+        }
+        fn high_risk_guard(&self) -> bool {
+            false
         }
     }
 }
