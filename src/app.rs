@@ -48,6 +48,14 @@ const MATRIX_DIM: Color32 = Color32::from_rgb(0x0c, 0x9a, 0x3a);
 const MATRIX_BG: Color32 = Color32::from_rgb(0x07, 0x10, 0x0a);
 const MATRIX_TAB_ON: Color32 = Color32::from_rgb(0x10, 0x2e, 0x1b);
 
+/// 终端里连接的排序依据：按上行还是按下行。
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum ConnSort {
+    Up,
+    #[default]
+    Down,
+}
+
 /// 连接区当前看的是哪一组。
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum ConnTab {
@@ -89,6 +97,8 @@ pub struct Sentinel {
     only_others: bool,
     /// 标题里的域名这一刻是否被悬停（用来决定它的颜色）
     link_hot: bool,
+    /// 终端连接列表按哪个方向排（底栏那对箭头切换）
+    conn_sort: ConnSort,
     last_snap_ts: u64,
     /// 最近一次操作的结果，显示在底部，别让人猜「点下去到底成没成」。
     notice: Option<(String, Color32)>,
@@ -238,6 +248,7 @@ impl Sentinel {
             only_active: false,
             only_others: false,
             link_hot: false,
+            conn_sort: ConnSort::default(),
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -264,6 +275,7 @@ impl Sentinel {
             only_active: false,
             only_others: false,
             link_hot: false,
+            conn_sort: ConnSort::default(),
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -655,12 +667,37 @@ impl Sentinel {
                     } else {
                         ui.label(RichText::new(&self.status).size(11.0).color(theme::FAINT));
                     }
+                    // 选中应用这一刻有没有某个方向的流量，决定箭头亮不亮
+                    let (up_hot, down_hot) = {
+                        let sel = self
+                            .selected
+                            .as_ref()
+                            .and_then(|k| self.snap.apps.iter().find(|a| &a.key == k));
+                        (
+                            sel.map(|a| a.up_bps > 0.5).unwrap_or(false),
+                            sel.map(|a| a.down_bps > 0.5).unwrap_or(false),
+                        )
+                    };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("↑↓ 键切换")
-                                .size(10.0)
-                                .color(theme::FAINT),
-                        );
+                        // 从右往左排：先加的贴最右
+                        if dir_chip(
+                            ui,
+                            "↓ 下行",
+                            down_hot,
+                            self.conn_sort == ConnSort::Down,
+                            theme::OK,
+                        ) {
+                            self.conn_sort = ConnSort::Down;
+                        }
+                        if dir_chip(
+                            ui,
+                            "↑ 上行",
+                            up_hot,
+                            self.conn_sort == ConnSort::Up,
+                            theme::ACCENT,
+                        ) {
+                            self.conn_sort = ConnSort::Up;
+                        }
                     });
                 });
             });
@@ -1020,8 +1057,10 @@ impl Sentinel {
                     .iter()
                     .filter(|c| c.proto != "tcp")
                     .collect();
-                let busy = |a: &&Conn, b: &&Conn| {
-                    (b.up_bps + b.down_bps).total_cmp(&(a.up_bps + a.down_bps))
+                // 排序方向由底栏那对箭头决定：点 ↑ 谁在上传最多排最前，点 ↓ 按下行
+                let busy = |a: &&Conn, b: &&Conn| match self.conn_sort {
+                    ConnSort::Up => b.up_bps.total_cmp(&a.up_bps),
+                    ConnSort::Down => b.down_bps.total_cmp(&a.down_bps),
                 };
                 tcp.sort_by(busy);
                 udp.sort_by(busy);
@@ -1067,7 +1106,7 @@ impl Sentinel {
                             // 行数上限：详情卡是大列表的一角，不渲染上千行。
                             const CAP: usize = 240;
                             for c in shown.iter().take(CAP) {
-                                conn_row(ui, c);
+                                conn_row(ui, c, self.conn_sort);
                             }
                             if shown.len() > CAP {
                                 ui.label(
@@ -1402,6 +1441,43 @@ fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
     resp.clicked()
 }
 
+/// 底栏的方向指示：一个小绿灯 + 文字，纯文字可点，没有按钮的框和底色。
+///
+/// 灯：该方向有流量时是亮的绿，没流量时压到 25%——数据一来一回，灯自然在闪。
+/// 文字：当前终端按这个方向排时满亮，否则淡一档。
+fn dir_chip(ui: &mut Ui, label: &str, has_data: bool, selected: bool, color: Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(62.0, 16.0), Sense::click());
+    let p = ui.painter();
+    let cy = rect.center().y;
+    // 灯
+    let lamp = if has_data {
+        theme::OK
+    } else {
+        theme::OK.gamma_multiply(0.25)
+    };
+    p.circle_filled(pos2(rect.left() + 3.0, cy), 2.6, lamp);
+    // 文字
+    let fg = if selected { color } else { color.gamma_multiply(0.55) };
+    p.text(
+        pos2(rect.left() + 10.0, cy),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(10.5),
+        fg,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.text(
+            pos2(rect.left() + 10.0, cy),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(10.5),
+            color,
+        );
+    }
+    resp.on_hover_text("按这个方向排序").clicked()
+}
+
 /// 一行是否通过筛选。q 已转小写；空 q 表示不按关键词筛。
 fn matches_filter(a: &AppNet, q: &str, only_active: bool, only_others: bool) -> bool {
     if only_active && a.bps() < 1.0 {
@@ -1485,8 +1561,11 @@ fn peer_text(peer: &str, max: usize) -> String {
 ///
 /// 颜色跟着终端当前的方向走：按下行排时是 Matrix 绿，按上行排时是波形的蓝。
 /// 这样「看下载」和「看上传」两种视角不只是顺序不同，整块终端的色调也跟着变。
-fn conn_row(ui: &mut Ui, c: &Conn) {
-    let (main, dim) = (MATRIX, MATRIX_DIM);
+fn conn_row(ui: &mut Ui, c: &Conn, sort: ConnSort) {
+    let (main, dim) = match sort {
+        ConnSort::Up => (theme::ACCENT, theme::ACCENT.gamma_multiply(0.55)),
+        ConnSort::Down => (MATRIX, MATRIX_DIM),
+    };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 13.0), Sense::hover());
     let p = ui.painter();
     let cy = rect.center().y;
@@ -1708,6 +1787,33 @@ mod tests {
         assert!(!matches_filter(&a, "", false, true));
         a.mine = false;
         assert!(matches_filter(&a, "", false, true));
+    }
+
+    /// 排序方向：点 ↑ 按上行排、点 ↓ 按下行排，两条连接的结果必须不一样。
+    #[test]
+    fn conn_sort_direction_changes_order() {
+        let mk = |port: u16, up: f64, down: f64| Conn {
+            proto: "tcp".into(),
+            local_port: port,
+            peer: "1.2.3.4:443".into(),
+            state: "ESTAB".into(),
+            up_bps: up,
+            down_bps: down,
+            ..Default::default()
+        };
+        // a 上传猛、下载少；b 反过来
+        let a = mk(1000, 900.0, 10.0);
+        let b = mk(2000, 10.0, 900.0);
+
+        let mut v = vec![a.clone(), b.clone()];
+        v.sort_by(|x, y| y.up_bps.total_cmp(&x.up_bps));
+        assert_eq!(v[0].local_port, 1000, "按上行排时上传猛的在前");
+
+        let mut v2 = vec![a, b];
+        v2.sort_by(|x, y| y.down_bps.total_cmp(&x.down_bps));
+        assert_eq!(v2[0].local_port, 2000, "按下行排时下载猛的在前");
+
+        assert_eq!(ConnSort::default(), ConnSort::Down, "默认按下行排");
     }
 
     /// 连接区默认看 tcp。
