@@ -1669,7 +1669,9 @@ fn conn_parts(c: &Conn) -> (String, String, String) {
     // 对端收窄到 16 字符：腾出的宽度给行尾那一列速率，
     // 否则终端里只有端口和状态，切换方向时用户看不出任何区别。
     let peer = peer_text(&c.peer, 16);
-    let state: String = short_state(&c.state).chars().take(6).collect();
+    // 状态压到 3 字符（EST/CLO/SYN/LIS/UNC）：腾出的宽度给两个方向的速率，
+    // 一列一列切的话，空闲连接两个方向都是 0，切换等于没变化。
+    let state: String = short_state(&c.state).chars().take(3).collect();
     (port, peer, state)
 }
 
@@ -1713,22 +1715,36 @@ fn conn_row(ui: &mut Ui, c: &Conn, sort: ConnSort) {
     let x = rect.left();
     let (port, peer, state) = conn_parts(c);
     let mono = FontId::monospace(10.5);
-    p.text(pos2(x + 28.0, cy), Align2::RIGHT_CENTER, port, mono.clone(), main);
-    p.text(pos2(x + 32.0, cy), Align2::LEFT_CENTER, "->", mono.clone(), dim);
-    p.text(pos2(x + 50.0, cy), Align2::LEFT_CENTER, peer, mono.clone(), main);
-    p.text(pos2(x + 154.0, cy), Align2::LEFT_CENTER, state, mono.clone(), dim);
-    // 行尾这一列跟着方向走：按上行排就显示上行速率，按下行排就显示下行速率。
-    // 这才是切换方向时真正变的东西——顺序和颜色只是附带。
-    let rate = match sort {
-        ConnSort::Up => c.up_bps,
-        ConnSort::Down => c.down_bps,
+    p.text(pos2(x + 26.0, cy), Align2::RIGHT_CENTER, port, mono.clone(), main);
+    p.text(pos2(x + 30.0, cy), Align2::LEFT_CENTER, "->", mono.clone(), dim);
+    p.text(pos2(x + 48.0, cy), Align2::LEFT_CENTER, peer, mono.clone(), main);
+    p.text(pos2(x + 150.0, cy), Align2::LEFT_CENTER, state, mono.clone(), dim);
+
+    // 两个方向的速率同时显示，当前排序方向的那一列用亮色，另一列压暗。
+    // 这样每行信息是完整的，切换时也能明显看出「现在在看哪一边」。
+    let up_col = if sort == ConnSort::Up {
+        theme::ACCENT
+    } else {
+        theme::ACCENT.gamma_multiply(0.4)
+    };
+    let down_col = if sort == ConnSort::Down {
+        MATRIX
+    } else {
+        MATRIX.gamma_multiply(0.4)
     };
     p.text(
-        pos2(x + 258.0, cy),
-        Align2::RIGHT_CENTER,
-        rate_short(rate),
+        pos2(x + 172.0, cy),
+        Align2::LEFT_CENTER,
+        format!("↑{}", rate_short(c.up_bps)),
+        mono.clone(),
+        up_col,
+    );
+    p.text(
+        pos2(x + 210.0, cy),
+        Align2::LEFT_CENTER,
+        format!("↓{}", rate_short(c.down_bps)),
         mono,
-        main,
+        down_col,
     );
 }
 
@@ -1854,8 +1870,8 @@ mod tests {
         assert_eq!(pa, "80");
         assert_eq!(pb, "45678");
         assert!(peer_a.chars().count() <= 16 && peer_b.chars().count() <= 16);
-        assert_eq!(sa, "ESTAB");
-        assert_eq!(sb, "CLOSEW"); // 缩写后正好 6 列
+        assert_eq!(sa, "EST");
+        assert_eq!(sb, "CLO"); // 压到 3 列，给两个方向的速率腾位置
         assert!(peer_a.is_ascii() && peer_b.is_ascii());
         assert!(sa.is_ascii() && sb.is_ascii());
     }
@@ -2127,7 +2143,7 @@ mod tests {
         let (port, peer, state) = conn_parts(&c);
         assert_eq!(port, "5353");
         assert_eq!(peer, "0.0.0.0:*");
-        assert_eq!(state, "UNCONN");
+        assert_eq!(state, "UNC");
     }
 
     /// 回车与点按钮走同一条路：选中项按回车也要给同样的反馈。
