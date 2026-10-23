@@ -31,6 +31,13 @@ const C_SW: f32 = 60.0;
 const PAD_L: f32 = 10.0;
 const ROW_H: f32 = 32.0;
 
+// 总览右上角三段的固定槽宽。数值位数变化只在槽内伸缩，槽本身不动——
+// 拼成一整句的话，刷新时字会跟着数字一起左右飘。
+const SLOT_PEAK: f32 = 134.0;
+const SLOT_RATE: f32 = 110.0;
+const SLOT_GAP: f32 = 12.0;
+const SLOT_UNIT: f32 = 30.0;
+
 /// 除波形外的固定占位。
 fn fixed_width() -> f32 {
     C_NAME + C_VENDOR + C_USER + C_PORT + C_UP + C_DOWN + C_BW + C_SW + PAD_L
@@ -482,9 +489,6 @@ impl Sentinel {
         let cur_down = self.total.down.last().copied().unwrap_or(0.0);
         let peak_down = self.total.down.iter().copied().fold(0.0_f64, f64::max);
         let peak_up = self.total.up.iter().copied().fold(0.0_f64, f64::max);
-        let (uv, uu) = human_rate(cur_up);
-        let (dv, du) = human_rate(cur_down);
-        let (pv, pu) = human_rate(peak_down.max(peak_up));
 
         p.text(
             pos2(rect.left() + 10.0, rect.top() + 12.0),
@@ -493,13 +497,26 @@ impl Sentinel {
             FontId::proportional(10.5),
             theme::FAINT,
         );
-        p.text(
-            pos2(rect.right() - 10.0, rect.top() + 12.0),
-            Align2::RIGHT_CENTER,
-            format!("↑ {uv} {uu}   ↓ {dv} {du}   峰值 {pv} {pu}"),
-            FontId::monospace(10.5),
-            theme::DIM,
-        );
+
+        // 三段文字各占固定槽位，从右往左排：峰值 / 下行 / 上行。
+        // 拼成一整句的话，数值从 "9.9 KB/s" 变成 "10.80 MB/s" 会把整句往左推，
+        // 每次刷新字都在飘。分槽位后只有槽内数值自己伸缩，槽本身不动。
+        let y = rect.top() + 12.0;
+        let right = rect.right() - 10.0;
+        let half = 7.0;
+        let peak_seg = Rect::from_min_max(pos2(right - SLOT_PEAK, y - half), pos2(right, y + half));
+        let down_right = peak_seg.left() - SLOT_GAP;
+        let down_seg =
+            Rect::from_min_max(pos2(down_right - SLOT_RATE, y - half), pos2(down_right, y + half));
+        let up_right = down_seg.left() - SLOT_GAP;
+        let up_seg =
+            Rect::from_min_max(pos2(up_right - SLOT_RATE, y - half), pos2(up_right, y + half));
+
+        // 颜色跟着曲线走：上行蓝、下行绿，箭头、数字、单位同一色，一眼对得上图。
+        rate_slot(&p, up_seg, "↑", cur_up, theme::ACCENT);
+        rate_slot(&p, down_seg, "↓", cur_down, theme::OK);
+        // 峰值没有方向，保持中性灰。
+        rate_slot(&p, peak_seg, "峰值", peak_down.max(peak_up), theme::FAINT);
 
         let chart = Rect::from_min_max(
             pos2(rect.left() + 10.0, rect.top() + 22.0),
@@ -930,6 +947,36 @@ fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64]) {
     }
 }
 
+/// 在固定槽位里画「标签 … 数值 单位」。
+///
+/// 数值右对齐到单位区左侧、单位左对齐贴槽右端：单位从 B/s 换成 MB/s 时
+/// 宽度不变（SLOT_UNIT 固定），数字就不会被推着走。
+fn rate_slot(p: &egui::Painter, seg: Rect, label: &str, bps: f64, color: Color32) {
+    let (v, u) = human_rate(bps);
+    let cy = seg.center().y;
+    p.text(
+        pos2(seg.left(), cy),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(10.5),
+        color,
+    );
+    p.text(
+        pos2(seg.right() - SLOT_UNIT, cy),
+        Align2::RIGHT_CENTER,
+        v,
+        FontId::monospace(10.5),
+        color,
+    );
+    p.text(
+        pos2(seg.right() - SLOT_UNIT + 3.0, cy),
+        Align2::LEFT_CENTER,
+        u,
+        FontId::monospace(10.5),
+        color,
+    );
+}
+
 /// 总览波形：两条线叠画（上行蓝、下行绿）+ 三道淡网格。
 ///
 /// 归一化用窗口内峰值，不写绝对刻度：这是「波动记录仪」，看的是形状和相对高低；
@@ -1193,6 +1240,30 @@ mod tests {
         // 单个应用的波形也要各存一份
         assert!(s.waves.contains_key("k1"));
         assert!(s.waves.contains_key("k2"));
+    }
+
+    /// 三段固定槽位必须塞得进最窄的列表宽度（最小窗口 980 − 详情面板 300 − 边距）。
+    #[test]
+    fn rate_slots_fit_the_narrowest_list() {
+        let need = SLOT_PEAK + SLOT_RATE * 2.0 + SLOT_GAP * 2.0;
+        let title = 120.0; // 左上「全机流量 · 近 1 分钟」大致占位
+        let narrow = 980.0 - 300.0 - 20.0;
+        assert!(
+            need + title < narrow,
+            "三段 {need}px + 标题 {title}px 塞不进 {narrow}px"
+        );
+    }
+
+    /// 最长的一串数字+单位也要留在槽内，否则会压到隔壁槽。
+    #[test]
+    fn rate_text_fits_inside_its_slot() {
+        // 10.5px 等宽字约 6.3px/字符
+        let (v, u) = human_rate(999_990_000.0);
+        let w = (v.chars().count() + u.chars().count()) as f32 * 6.3;
+        assert!(
+            w <= SLOT_RATE - SLOT_UNIT + 2.0 || w < SLOT_RATE,
+            "数字 {v} {u} 宽 {w}px，超出槽宽 {SLOT_RATE}px"
+        );
     }
 
     /// 多端口只显示第一个 + 计数，不能出现「5672 25…」这种看起来像端口 25 的东西。
