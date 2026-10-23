@@ -72,8 +72,10 @@ pub struct Sentinel {
     waves: HashMap<String, Wave>,
     selected: Option<String>,
     status: String,
-    /// 总闸：关掉 = 摘表放行所有人。
-    master: bool,
+    /// 详情卡是否展开。右上角的叉关掉它，列表就占满整宽。
+    detail_open: bool,
+    /// 「关闭进程」的二次确认：(应用 key, 到期时刻)。3 秒内不再点就失效。
+    kill_confirm: Option<(String, std::time::Instant)>,
     last_snap_ts: u64,
     /// 最近一次操作的结果，显示在底部，别让人猜「点下去到底成没成」。
     notice: Option<(String, Color32)>,
@@ -179,7 +181,13 @@ impl Sentinel {
         // 默认就走提权：装了 polkit 规则时是静默的，没装才会弹一次密码框。
         // FWMON_NO_ELEVATE=1 可以关掉（开发时省一次授权）。
         // FWMON_SELECT=<应用名> 启动就选中它，截图核对用。
-        let want_elevate = std::env::var("FWMON_NO_ELEVATE").ok().as_deref() != Some("1");
+        // 只有 polkit 规则装好了才默认提权：没装就提权等于每次启动弹一次密码框，
+        // 比「安静地只看自己」更烦。装了规则就是静默的，用户不必知道这层。
+        let policy_ready =
+            std::path::Path::new("/usr/share/polkit-1/actions/club.skynet.fwmon.helper.policy")
+                .exists();
+        let want_elevate =
+            policy_ready && std::env::var("FWMON_NO_ELEVATE").ok().as_deref() != Some("1");
         let pinned = std::env::var("FWMON_SELECT").ok().filter(|s| !s.is_empty());
         let (helper, status) = match Helper::spawn(want_elevate, uid) {
             Ok(h) => (
@@ -208,7 +216,8 @@ impl Sentinel {
             waves: HashMap::new(),
             selected: None,
             status,
-            master: false,
+            detail_open: true,
+            kill_confirm: None,
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -226,7 +235,8 @@ impl Sentinel {
             waves: HashMap::new(),
             selected: None,
             status: String::new(),
-            master: false,
+            detail_open: true,
+            kill_confirm: None,
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -366,6 +376,7 @@ impl Sentinel {
         };
         self.selected = Some(keys[next].clone());
         self.user_picked = true;
+        self.detail_open = true;
     }
 
     fn send(&mut self, cmd: Cmd) {
@@ -420,20 +431,14 @@ impl Sentinel {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 总闸：只在有阻断时才亮起来，平时就是一个普通按钮。
+                        // 拦截数只做统计，不再是按钮：解除拦截在详情卡里逐个做。
                         let active = self.snap.apps.iter().filter(|a| a.blocked).count();
-                        let (label, color) = if active > 0 {
-                            (format!("全部放行（拦截中 {active}）"), theme::WARN)
-                        } else {
-                            ("拦截未启用".to_string(), theme::FAINT)
-                        };
-                        let btn = Button::new(RichText::new(label).size(11.5).color(color))
-                            .fill(if active > 0 { theme::FIELD } else { theme::DOCK })
-                            .min_size(vec2(140.0, 24.0));
-                        if ui.add(btn).clicked() && (active > 0 || self.master) {
-                            self.send(Cmd::Release);
-                            self.master = false;
-                            self.notice = Some(("已全部放行，规则表已摘除".into(), theme::OK));
+                        if active > 0 {
+                            ui.label(
+                                RichText::new(format!("已拦截 {active}"))
+                                    .size(11.0)
+                                    .color(theme::WARN),
+                            );
                         }
 
                         if !self.snap.privileged && self.snap.error.is_none() {
@@ -698,14 +703,21 @@ impl Sentinel {
         if let Some(key) = clicked_row {
             self.selected = Some(key);
             self.user_picked = true;
+            self.detail_open = true;
         }
     }
 
     fn detail(&mut self, ui: &mut Ui) {
+        if !self.detail_open {
+            return;
+        }
         let Some(sel) = self.selected.clone() else { return };
         let Some(app) = self.snap.apps.iter().find(|a| a.key == sel).cloned() else {
             return;
         };
+        let mut close_req = false;
+        let mut block_req = false;
+        let mut kill_req = false;
         egui::Panel::right("detail")
             .exact_size(300.0)
             .resizable(false)
@@ -716,11 +728,27 @@ impl Sentinel {
                     .stroke(Stroke::new(1.0, theme::SEP)),
             )
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(&app.name)
-                        .size(14.0)
-                        .color(theme::TEXT),
-                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&app.name).size(14.0).color(theme::TEXT))
+                            .truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // 手绘的关闭叉：不依赖任何字形，跨平台一致
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                        let c = if resp.hovered() { theme::TEXT } else { theme::FAINT };
+                        let r = rect.shrink(4.5);
+                        let stroke = Stroke::new(1.4, c);
+                        ui.painter()
+                            .line_segment([r.left_top(), r.right_bottom()], stroke);
+                        ui.painter()
+                            .line_segment([r.right_top(), r.left_bottom()], stroke);
+                        if resp.clicked() {
+                            close_req = true;
+                        }
+                    });
+                });
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(format!("{} · {}", app.vendor, app.user))
@@ -750,21 +778,54 @@ impl Sentinel {
                 kv(ui, "累计下行", &human_bytes(app.total_down));
 
                 ui.add_space(8.0);
-                let (label, fill) = if app.blocked {
-                    ("解除阻断", theme::FIELD)
-                } else {
-                    ("阻断它的网络", theme::DANGER.gamma_multiply(0.45))
-                };
-                if ui
-                    .add(
-                        Button::new(RichText::new(label).size(12.0))
-                            .fill(fill)
-                            .min_size(vec2(ui.available_width(), 28.0)),
-                    )
-                    .clicked()
-                {
-                    self.toggle_block(&app);
-                }
+                // 两个操作并排：拦截（可逆）、关闭进程（不可逆，要点两次）
+                let half = (ui.available_width() - 6.0) / 2.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (label, fill) = if app.blocked {
+                        ("解除拦截", theme::FIELD)
+                    } else {
+                        ("拦截", theme::DANGER.gamma_multiply(0.45))
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new(label).size(12.0))
+                                .fill(fill)
+                                .min_size(vec2(half, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        block_req = true;
+                    }
+
+                    // 关闭进程：第一次点变成「确认关闭」，3 秒内再点才真发信号。
+                    // 杀进程不可逆，值一步误触的代价比多点一次大得多。
+                    let confirming = self
+                        .kill_confirm
+                        .as_ref()
+                        .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
+                        .unwrap_or(false);
+                    let (ktext, kfill, kfg) = if confirming {
+                        ("确认关闭", theme::DANGER.gamma_multiply(0.75), theme::TEXT)
+                    } else {
+                        (
+                            "关闭进程",
+                            Color32::from_rgb(0x38, 0x28, 0x28),
+                            theme::DANGER,
+                        )
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new(ktext).size(12.0).color(kfg))
+                                .fill(kfill)
+                                .min_size(vec2(half, 28.0)),
+                        )
+                        .on_hover_text("向该应用的进程发送 SIGTERM，不可撤销")
+                        .clicked()
+                    {
+                        kill_req = true;
+                    }
+                });
 
                 ui.add_space(12.0);
                 ui.separator();
@@ -788,13 +849,12 @@ impl Sentinel {
                 tcp.sort_by(busy);
                 udp.sort_by(busy);
 
-                ui.label(RichText::new("连接").size(11.5).color(theme::DIM));
-                ui.add_space(4.0);
-
-                // 页签左右各半，占满面板宽度
-                let half = (ui.available_width() - 6.0) / 2.0;
+                // 标签与页签同一行：详情卡垂直空间金贵，能省一行是一行
                 ui.horizontal(|ui| {
+                    ui.label(RichText::new("连接").size(11.5).color(theme::DIM));
+                    ui.add_space(4.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let half = (ui.available_width() - 6.0) / 2.0;
                     if tab_button(ui, "tcp", tcp.len(), self.conn_tab == ConnTab::Tcp, half) {
                         self.conn_tab = ConnTab::Tcp;
                     }
@@ -851,6 +911,29 @@ impl Sentinel {
                         });
                 });
             });
+
+        // 闭包内只置标志，动作在这里做：避免在 UI 闭包里反复借 self。
+        if close_req {
+            self.detail_open = false;
+            self.kill_confirm = None;
+        }
+        if block_req {
+            self.toggle_block(&app);
+        }
+        if kill_req {
+            match kill_step(self.kill_confirm.as_ref(), &app.key, std::time::Instant::now()) {
+                KillStep::Fire => {
+                    self.send(Cmd::Kill {
+                        key: app.key.clone(),
+                    });
+                    self.kill_confirm = None;
+                }
+                KillStep::Arm(until) => {
+                    self.kill_confirm = Some((app.key.clone(), until));
+                    self.notice = Some(("再点一次确认关闭进程".into(), theme::WARN));
+                }
+            }
+        }
     }
 }
 
@@ -1083,6 +1166,23 @@ fn terminal_frame() -> Frame {
         .inner_margin(Margin::symmetric(7, 6))
 }
 
+/// 「关闭进程」的二次确认状态机。
+/// 杀进程不可逆，第一次点只上膛，3 秒内再点才开火；超时就自动卸下。
+#[derive(Debug, PartialEq)]
+enum KillStep {
+    /// 上膛：记录到期时刻
+    Arm(std::time::Instant),
+    /// 开火
+    Fire,
+}
+
+fn kill_step(armed: Option<&(String, std::time::Instant)>, key: &str, now: std::time::Instant) -> KillStep {
+    match armed {
+        Some((k, until)) if k == key && *until > now => KillStep::Fire,
+        _ => KillStep::Arm(now + std::time::Duration::from_secs(3)),
+    }
+}
+
 /// 页签按钮：选中态用暗绿底 + 荧光绿字，未选中压成灰。返回是否被点。
 fn tab_button(ui: &mut Ui, name: &str, n: usize, active: bool, w: f32) -> bool {
     let (fg, fill) = if active {
@@ -1263,6 +1363,25 @@ mod tests {
         assert_eq!(sb, "CLOSEW"); // 缩写后正好 6 列
         assert!(peer_a.is_ascii() && peer_b.is_ascii());
         assert!(sa.is_ascii() && sb.is_ascii());
+    }
+
+    /// 关进程必须点两次：第一次只上膛，3 秒内再点才开火；换个应用或超时都要重新上膛。
+    #[test]
+    fn kill_needs_two_clicks_and_expires() {
+        let now = std::time::Instant::now();
+        // 从没点过 → 上膛
+        match kill_step(None, "k1", now) {
+            KillStep::Arm(until) => assert!(until > now + std::time::Duration::from_secs(2)),
+            KillStep::Fire => panic!("第一次点不该开火"),
+        }
+        // 已上膛且未过期 → 开火
+        let armed = ("k1".to_string(), now + std::time::Duration::from_secs(2));
+        assert_eq!(kill_step(Some(&armed), "k1", now), KillStep::Fire);
+        // 已过期 → 重新上膛
+        let expired = ("k1".to_string(), now - std::time::Duration::from_millis(1));
+        assert!(matches!(kill_step(Some(&expired), "k1", now), KillStep::Arm(_)));
+        // 上膛的是别的应用 → 不能替它开火
+        assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
     }
 
     /// 连接区默认看 tcp。

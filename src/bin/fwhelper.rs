@@ -15,6 +15,29 @@ use std::io::{BufRead, Write};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
+/// 给这些 pid 发 SIGTERM。返回真正发到的个数。
+///
+/// 只发 TERM 不发 KILL：给应用一个自己收尾的机会（存盘、关连接）。
+/// 不理会信号的进程会留在列表里，用户可以再点一次。
+fn kill_pids(pids: &[i32]) -> Result<usize, String> {
+    let mut n = 0;
+    for pid in pids {
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            continue;
+        }
+        // 用 kill 命令而不是引 libc：少一个依赖，行为也直白。
+        let out = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
@@ -112,6 +135,20 @@ fn main() {
                         Ok(()) => notice = Some(format!("已阻断（{} 个进程）", pids.len())),
                         Err(e) => notice = Some(format!("阻断失败：{e}")),
                     }
+                }
+                Ok(Cmd::Kill { key }) => {
+                    let snap = be.snapshot(my_uid);
+                    let pids = snap
+                        .apps
+                        .iter()
+                        .find(|a| a.key == key)
+                        .map(|a| a.pids.clone())
+                        .unwrap_or_default();
+                    notice = Some(match kill_pids(&pids) {
+                        Ok(0) => "没有可关闭的进程（可能已退出）".to_string(),
+                        Ok(n) => format!("已向 {n} 个进程发送关闭信号"),
+                        Err(e) => format!("关闭进程失败：{e}"),
+                    });
                 }
                 Ok(Cmd::Unblock { key }) => {
                     notice = Some(match be.unblock(&key) {
