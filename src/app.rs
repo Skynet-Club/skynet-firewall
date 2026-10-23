@@ -672,35 +672,12 @@ impl Sentinel {
                     } else {
                         ui.label(RichText::new(&self.status).size(11.0).color(theme::FAINT));
                     }
-                    // 选中应用这一刻有没有某个方向的流量，决定箭头亮不亮
-                    let (up_hot, down_hot) = {
-                        let sel = self
-                            .selected
-                            .as_ref()
-                            .and_then(|k| self.snap.apps.iter().find(|a| &a.key == k));
-                        (
-                            sel.map(|a| a.up_bps > 0.5).unwrap_or(false),
-                            sel.map(|a| a.down_bps > 0.5).unwrap_or(false),
-                        )
-                    };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // 从右往左排：先加的贴最右
-                        if dir_chip(
-                            ui,
-                            "↓ 下行",
-                            down_hot,
-                            self.conn_sort == ConnSort::Down,
-                            theme::OK,
-                        ) {
+                        if dir_chip(ui, "下行", self.conn_sort == ConnSort::Down, theme::OK) {
                             self.conn_sort = ConnSort::Down;
                         }
-                        if dir_chip(
-                            ui,
-                            "↑ 上行",
-                            up_hot,
-                            self.conn_sort == ConnSort::Up,
-                            theme::ACCENT,
-                        ) {
+                        if dir_chip(ui, "上行", self.conn_sort == ConnSort::Up, theme::ACCENT) {
                             self.conn_sort = ConnSort::Up;
                         }
                     });
@@ -1446,11 +1423,11 @@ fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
     resp.clicked()
 }
 
-/// 底栏的方向指示：一个小绿灯 + 文字，纯文字可点，没有按钮的框和底色。
+/// 底栏的方向指示：一个小灯 + 文字，纯文字可点，没有按钮的框和底色。
 ///
-/// 灯：该方向有流量时是亮的绿，没流量时压到 25%——数据一来一回，灯自然在闪。
-/// 文字：当前终端按这个方向排时满亮，否则淡一档。
-fn dir_chip(ui: &mut Ui, label: &str, has_data: bool, selected: bool, color: Color32) -> bool {
+/// 灯：当前终端按哪个方向排就亮绿，另一个是深灰。
+/// 文字：当前方向满亮，另一个淡一档。
+fn dir_chip(ui: &mut Ui, label: &str, selected: bool, color: Color32) -> bool {
     let font = FontId::proportional(10.5);
     // 先量文字宽度：控件按「灯 + 文字」的实际宽度分配，
     // 文字右端才能真的贴住控件右边界（写死宽度的话右边会留一截空白，
@@ -1463,11 +1440,12 @@ fn dir_chip(ui: &mut Ui, label: &str, has_data: bool, selected: bool, color: Col
     let (rect, resp) = ui.allocate_exact_size(vec2(tw + 13.0, 16.0), Sense::click());
     let p = ui.painter();
     let cy = rect.center().y;
-    // 灯：有数据亮、没数据压到 25%
-    let lamp = if has_data {
+    // 灯只表示「当前按哪个方向排」：选中的亮绿，另一个是深灰。
+    // 不再跟流量走——灯是用来指路的，不是用来看数据有没有动的。
+    let lamp = if selected {
         theme::OK
     } else {
-        theme::OK.gamma_multiply(0.25)
+        Color32::from_rgb(0x55, 0x55, 0x55)
     };
     p.circle_filled(pos2(rect.left() + 3.0, cy), 2.6, lamp);
     // 文字右对齐到控件右边
