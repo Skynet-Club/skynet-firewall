@@ -176,19 +176,29 @@ impl Sentinel {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
         let uid = crate::platform::current_uid();
-        // QA 旋钮：FWMON_ELEVATE=1 直接以 root 起采集器（跳过点按钮），
-        //         FWMON_SELECT=<应用名> 启动就选中它。都是为了截图核对。
-        let elevate = std::env::var("FWMON_ELEVATE").ok().as_deref() == Some("1");
+        // 默认就走提权：装了 polkit 规则时是静默的，没装才会弹一次密码框。
+        // FWMON_NO_ELEVATE=1 可以关掉（开发时省一次授权）。
+        // FWMON_SELECT=<应用名> 启动就选中它，截图核对用。
+        let want_elevate = std::env::var("FWMON_NO_ELEVATE").ok().as_deref() != Some("1");
         let pinned = std::env::var("FWMON_SELECT").ok().filter(|s| !s.is_empty());
-        let (helper, status) = match Helper::spawn(elevate, uid) {
+        let (helper, status) = match Helper::spawn(want_elevate, uid) {
             Ok(h) => (
                 Some(h),
-                if elevate {
+                if want_elevate {
                     "采集器以 root 运行，可见全部用户".to_string()
                 } else {
-                    "采集器已启动（未授权，只能看到自己的进程）".to_string()
+                    "未授权，只能看到自己的进程".to_string()
                 },
             ),
+            // 提权被拒（用户点了取消、或没装 polkit 规则）：退回只看自己，
+            // 不能因为这个让整个界面起不来。
+            Err(_) if want_elevate => match Helper::spawn(false, uid) {
+                Ok(h) => (
+                    Some(h),
+                    "未授权，只能看到自己的进程（可点右上角「授权查看全部」重试）".to_string(),
+                ),
+                Err(e2) => (None, e2),
+            },
             Err(e) => (None, e),
         };
         Self {

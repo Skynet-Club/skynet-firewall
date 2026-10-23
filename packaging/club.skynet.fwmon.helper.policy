@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>天网俱乐部</vendor>
+  <action id="club.skynet.fwmon.helper">
+    <description>联网进程采集器</description>
+    <message>需要权限来读取全部联网进程并管理防火墙规则</message>
+    <!-- 默认仍要管理员密码；真正的免密由 49-skynet-fwmon.rules 限定到
+         「本机活跃的 skynet 用户 + 这一个可执行文件路径」。
+         不做成 allow_active=yes：那等于本机任何活跃用户都能免密跑它。 -->
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <!-- 关键：只认这个路径。GUI 若拿别的路径（比如开发时的 target/release）
+         调 pkexec，路径对不上就照样要密码——这是有意为之。 -->
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/skynet-firewall/fwhelper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

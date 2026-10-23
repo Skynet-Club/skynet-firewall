@@ -1,0 +1,11 @@
+// 天网哨兵：让本机活跃的 skynet 用户免密启动采集器，别的用户、远程会话一律不免。
+// 这是 polkit 的「细粒度例外」，比在 sudoers 里开 NOPASSWD 窄得多：
+// 只对这个 action id、只对这个用户、只对本机会话生效。
+polkit.addRule(function (action, subject) {
+    if (action.id == "club.skynet.fwmon.helper" &&
+        subject.user == "skynet" &&
+        subject.local == true &&
+        subject.active == true) {
+        return polkit.Result.YES;
+    }
+});

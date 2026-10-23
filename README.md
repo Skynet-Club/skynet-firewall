@@ -71,8 +71,28 @@ macOS 观测靠 `libproc`/`pcblist`，拦截只能走 Network Extension（要签
 ## 构建与运行
 
     cargo build --release
-    ./target/release/fwmon          # 界面（未授权，只看自己）
-    # 界面上点「授权查看全部」会用 pkexec 拉起采集器
+    ./scripts/install.sh          # 需要 root，装到 /opt 并配 polkit 规则（只需一次）
+
+装完之后直接用安装路径启动，采集器会静默以 root 运行，不再弹密码框：
+
+    /opt/skynet-firewall/fwmon
+
+`./scripts/install.sh` 做三件事：
+
+1. 把 `fwmon` / `fwhelper` 装到 `/opt/skynet-firewall`（root 拥有，你改不了它——这是免密的前提，否则用户可写的二进制会被当成提权跳板）
+2. 装 polkit action `/usr/share/polkit-1/actions/club.skynet.fwmon.helper.policy`，`exec.path` 写死该路径
+3. 装 polkit 规则 `/etc/polkit-1/rules.d/49-skynet-fwmon.rules`：只对本机活跃的 `skynet` 用户放行
+
+别的用户、远程会话、以及任何不在 `/opt/skynet-firewall/fwhelper` 这个路径上的二进制，照样要密码。
+
+回滚：
+
+    sudo rm -f /usr/share/polkit-1/actions/club.skynet.fwmon.helper.policy \
+               /etc/polkit-1/rules.d/49-skynet-fwmon.rules
+    sudo rm -rf /opt/skynet-firewall
+    sudo systemctl restart polkit
+
+开发时直接跑 `./target/release/fwmon` 也行，但那条路径不在 polkit 白名单里，仍会弹一次授权。
 
 运维 / 排障子命令：
 

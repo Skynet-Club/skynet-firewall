@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.0.10
+
+- 启动默认自动提权：装了 polkit 规则时静默拿 root，不再需要点「授权查看全部」
+- 提权被拒（点了取消 / 没装规则）时回退到只看自己用户的进程，界面照常可用，不再整个起不来
+- 新增 `packaging/`：polkit action（exec.path 写死 /opt/skynet-firewall/fwhelper）+ rules（只对本机活跃的 skynet 用户放行）
+- 新增 `scripts/install.sh`：装到 /opt（root 拥有）、配 polkit、重启 polkit；带备份与回滚说明
+- `FWMON_NO_ELEVATE=1` 可关掉自动提权（开发时省一次授权）
+
 ## 1.0.9
 
 - 详情卡的连接区从「上下两组」改成左右页签：`tcp N` / `udp N`，各占一半宽度，选中态暗绿底
