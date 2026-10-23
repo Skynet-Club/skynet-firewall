@@ -503,8 +503,8 @@ impl Sentinel {
                             .color(theme::TEXT),
                     );
                     ui.label(
-                        RichText::new("by Skynet.Club")
-                            .size(10.5)
+                        RichText::new("· Skynet.Club")
+                            .size(11.0)
                             .color(theme::FAINT),
                     );
                     // 外链图标：手绘，不依赖任何字形（缺口字体里 ↗ 这类符号常常是空框）
