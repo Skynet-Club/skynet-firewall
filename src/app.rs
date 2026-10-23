@@ -28,7 +28,6 @@ const C_PORT: f32 = 72.0;
 const C_UP: f32 = 76.0;
 const C_DOWN: f32 = 76.0;
 const C_BW: f32 = 86.0;
-const C_SW: f32 = 60.0;
 const PAD_L: f32 = 10.0;
 const ROW_H: f32 = 32.0;
 
@@ -44,7 +43,7 @@ const SLOT_UNIT: f32 = 30.0;
 
 /// 除波形外的固定占位。
 fn fixed_width() -> f32 {
-    C_NAME + C_VENDOR + C_USER + C_PORT + C_UP + C_DOWN + C_BW + C_SW + PAD_L
+    C_NAME + C_VENDOR + C_USER + C_PORT + C_UP + C_DOWN + C_BW + PAD_L
 }
 
 /// 波形宽度 = 剩余空间。窄窗口下变窄、宽窗口下封顶 280，绝不挤掉别的列。
@@ -65,8 +64,6 @@ pub struct Sentinel {
     notice: Option<(String, Color32)>,
     /// 用户自己点过/按过方向键选行之后，就不再自动跟第一行。
     user_picked: bool,
-    /// 每一行开关按钮的矩形（key, rect）。测试要靠它发点击，将来 tooltip 也能用。
-    sw_hits: Vec<(String, Rect)>,
     /// QA 用：固定选中某个应用名（不设就走「跟第一行」）。
     pinned: Option<String>,
     /// 全机合计流量。跟每个应用各存一份不同：这里是所有应用求和，
@@ -188,7 +185,6 @@ impl Sentinel {
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
-            sw_hits: Vec::new(),
             total: Wave::default(),
         }
     }
@@ -206,7 +202,6 @@ impl Sentinel {
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
-            sw_hits: Vec::new(),
             pinned: None,
             total: Wave::default(),
         }
@@ -538,9 +533,7 @@ impl Sentinel {
         ui.add_space(6.0);
         header_row(ui, wave_w);
 
-        let mut action: Option<AppNet> = None;
         let mut clicked_row: Option<String> = None;
-        self.sw_hits.clear();
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -570,6 +563,9 @@ impl Sentinel {
 
                     let bg = if sel {
                         theme::ROW_SEL
+                    } else if app.blocked {
+                        // 列表不再有开关，阻断状态只能靠底色说：极淡的红，不刺眼但看得出
+                        Color32::from_rgb(0x3f, 0x31, 0x31)
                     } else if idx % 2 == 0 {
                         theme::ROW
                     } else {
@@ -577,22 +573,11 @@ impl Sentinel {
                     };
                     ui.painter().rect_filled(rect, 0.0, bg);
 
-                    // 开关按钮的矩形先算出来，行点击要避开它，否则按钮永远点不动。
-                    let sw_rect = Rect::from_min_size(
-                        pos2(rect.right() - C_SW - 6.0, rect.top() + 4.0),
-                        vec2(C_SW, ROW_H - 8.0),
-                    );
-                    let click_rect = Rect::from_min_max(
-                        rect.min,
-                        pos2(rect.right() - C_SW - 10.0, rect.max.y),
-                    );
-                    let row_resp = ui.interact(
-                        click_rect,
-                        ui.id().with(("row", idx)),
-                        Sense::click(),
-                    );
+                    // 整行可点：列表只负责选，操控在右侧详情卡里
+                    let row_resp =
+                        ui.interact(rect, ui.id().with(("row", idx)), Sense::click());
                     if row_resp.hovered() && !sel {
-                        ui.painter().rect_filled(click_rect, 0.0, theme::ROW_HOVER);
+                        ui.painter().rect_filled(rect, 0.0, theme::ROW_HOVER);
                     }
                     if row_resp.clicked() {
                         clicked_row = Some(app.key.clone());
@@ -670,28 +655,20 @@ impl Sentinel {
                     x += wave_w;
                     let _ = x;
 
-                    // 开关：按钮本身承担状态，不再单列一列「状态」。
-                    let (label, fg, fill) = if app.blocked {
-                        ("已阻断", theme::TEXT, theme::DANGER.gamma_multiply(0.55))
-                    } else {
-                        ("允许", theme::FAINT, theme::FIELD)
-                    };
-                    let btn = Button::new(RichText::new(label).size(11.0).color(fg))
-                        .fill(fill)
-                        .min_size(sw_rect.size());
-                    if ui.put(sw_rect, btn).clicked() {
-                        action = Some(app.clone());
+                    // 被阻断的行在波形右侧给一个极小的红点，滚动时也能扫到
+                    if app.blocked {
+                        ui.painter().circle_filled(
+                            pos2(rect.right() - 12.0, rect.center().y),
+                            3.0,
+                            theme::DANGER,
+                        );
                     }
-                    self.sw_hits.push((app.key.clone(), sw_rect));
                 }
             });
 
         if let Some(key) = clicked_row {
             self.selected = Some(key);
             self.user_picked = true;
-        }
-        if let Some(app) = action {
-            self.toggle_block(&app);
         }
     }
 
@@ -1161,20 +1138,14 @@ mod tests {
         out.textures_delta.clear();
     }
 
-    /// 点开关的完整路径：布局出矩形 → 移动 → 按下 → 抬起。
-    /// 没有特权时必须给出「为什么点了没反应」，而不是静默。
+    /// 列表只负责选：点一行就选中它，不再有开关按钮。
     #[test]
-    fn clicking_switch_without_privilege_explains_why() {
+    fn clicking_a_row_selects_it() {
         let ctx = egui::Context::default();
         let mut s = Sentinel::for_test(snapshot(false));
         frame(&ctx, &mut s, vec![]);
-        let (_, rect) = s
-            .sw_hits
-            .iter()
-            .find(|(k, _)| k == "k1")
-            .expect("第一行应该有开关按钮")
-            .clone();
-        let pos = rect.center();
+        // 第二行：顶栏 46 + 总览 96 + 间距 6 + 表头 24 + 行高 32 * 1.5
+        let pos = pos2(300.0, 46.0 + 96.0 + 6.0 + 24.0 + 32.0 * 1.5);
         let btn = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -1184,21 +1155,11 @@ mod tests {
         frame(&ctx, &mut s, vec![egui::Event::PointerMoved(pos)]);
         frame(&ctx, &mut s, vec![btn(true)]);
         frame(&ctx, &mut s, vec![btn(false)]);
-
-        let (msg, _) = s.notice.clone().expect("点开关后必须给提示");
-        assert!(msg.contains("授权"), "提示内容不对：{msg}");
-    }
-
-    /// 开关按钮不能被整行点击吃掉——两者都要能点到。
-    #[test]
-    fn switch_button_does_not_overlap_row_click_area() {
-        let ctx = egui::Context::default();
-        let mut s = Sentinel::for_test(snapshot(false));
-        frame(&ctx, &mut s, vec![]);
-        let (_, sw) = s.sw_hits.first().expect("没有按钮").clone();
-        // 行的可点区域必须止于按钮左边，否则按钮永远点不动
-        assert!(sw.left() > PAD_L + C_NAME, "开关位置异常");
-        assert!(sw.width() <= C_SW + 1.0);
+        assert_eq!(
+            s.selected.as_deref(),
+            Some("k2"),
+            "点第二行应该选中 k2"
+        );
     }
 
     /// 终端窗体靠等宽字符成像：两行只要长度不等，竖列就歪。
