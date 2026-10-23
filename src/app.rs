@@ -3,11 +3,11 @@
 //! 排版纪律（跟机库一致）：所有列定宽、数字右对齐、等宽字体。数值从 9 B/s 涨到
 //! 900 MB/s 时列不能动——否则整张表每秒都在抖，看着累还容易点错。
 
-use crate::model::{AppNet, Cmd, Snapshot, human_bytes, human_rate};
+use crate::model::{AppNet, Cmd, Conn, Snapshot, human_bytes, human_rate};
 use crate::theme;
 use egui::{
     Align, Align2, Button, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
-    Stroke, Ui, Vec2, pos2, vec2,
+    Stroke, Ui, pos2, vec2,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -70,7 +70,6 @@ struct Helper {
     child: Child,
     stdin: ChildStdin,
     rx: Receiver<String>,
-    privileged: bool,
 }
 
 impl Helper {
@@ -120,12 +119,7 @@ impl Helper {
             }
         });
 
-        Ok(Self {
-            child,
-            stdin,
-            rx,
-            privileged,
-        })
+        Ok(Self { child, stdin, rx })
     }
 
     fn send(&mut self, cmd: &Cmd) -> Result<(), String> {
@@ -134,9 +128,6 @@ impl Helper {
         self.stdin.flush().map_err(|e| e.to_string())
     }
 
-    fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
 }
 
 impl Sentinel {
@@ -678,24 +669,74 @@ impl Sentinel {
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(6.0);
-                ui.label(RichText::new("连接").size(11.5).color(theme::DIM));
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("conns")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for c in &app.conn_list {
-                            let text = format!("{} {} ← {}", c.proto, c.local_port, c.peer);
-                            ui.label(RichText::new(text).size(10.5).color(theme::FAINT));
-                        }
-                        if app.conns > 30 {
-                            ui.label(
-                                RichText::new(format!("仅显示前 30 条，共 {} 条", app.conns))
-                                    .size(10.0)
-                                    .color(theme::FAINT),
-                            );
-                        }
+
+                // tcp / udp 分两组，组内活跃的排前面——否则一屏全是闲着的 LISTEN/UNCONN，
+                // 真正在传数据的那几条被挤到看不见。
+                let mut tcp: Vec<&Conn> = app
+                    .conn_list
+                    .iter()
+                    .filter(|c| c.proto == "tcp")
+                    .collect();
+                let mut udp: Vec<&Conn> = app
+                    .conn_list
+                    .iter()
+                    .filter(|c| c.proto != "tcp")
+                    .collect();
+                let busy = |a: &&Conn, b: &&Conn| {
+                    (b.up_bps + b.down_bps).total_cmp(&(a.up_bps + a.down_bps))
+                };
+                tcp.sort_by(busy);
+                udp.sort_by(busy);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("连接").size(11.5).color(theme::DIM));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("tcp {} · udp {}", tcp.len(), udp.len()))
+                                .size(10.0)
+                                .color(theme::FAINT),
+                        );
                     });
+                });
+                ui.add_space(4.0);
+
+                terminal_frame().show(ui, |ui| {
+                    let mut rows: Vec<(String, Color32)> = Vec::new();
+                    if tcp.is_empty() && udp.is_empty() {
+                        rows.push(("  没有活动连接".to_string(), theme::FAINT));
+                    }
+                    if !tcp.is_empty() {
+                        rows.push((group_head("tcp", tcp.len()), theme::FAINT));
+                        rows.extend(tcp.iter().map(|c| (conn_line(c), theme::DIM)));
+                    }
+                    if !udp.is_empty() {
+                        rows.push((group_head("udp", udp.len()), theme::ACCENT));
+                        rows.extend(udp.iter().map(|c| (conn_line(c), theme::DIM)));
+                    }
+                    if app.conn_list.len() < app.conns {
+                        rows.push((
+                            format!("  …另有 {} 条未列出", app.conns - app.conn_list.len()),
+                            theme::FAINT,
+                        ));
+                    }
+                    // 行数上限：详情卡是大列表的一角，不需要渲染上千个 label。
+                    const CAP: usize = 240;
+                    if rows.len() > CAP {
+                        rows.truncate(CAP);
+                        rows.push(("  …以下省略".to_string(), theme::FAINT));
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("connterm")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // 终端风格靠行间零间距 + 等宽字体撑起来，行距一加就不像了。
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (text, color) in &rows {
+                                ui.label(RichText::new(text).monospace().size(10.5).color(*color));
+                            }
+                        });
+                });
             });
     }
 }
@@ -844,6 +885,53 @@ fn short_exe(exe: &str) -> String {
     s
 }
 
+/// 详情卡里的「终端」窗体：比面板深一档的底 + 一道细边，靠等宽字体和紧行距成像。
+fn terminal_frame() -> Frame {
+    Frame::NONE
+        .fill(Color32::from_rgb(0x1b, 0x1b, 0x1b))
+        .stroke(Stroke::new(1.0, theme::SEP))
+        .inner_margin(Margin::symmetric(7, 6))
+}
+
+/// 分组头补到固定宽度，右端对齐——否则 tcp 组和 udp 组的横线收在两种位置。
+fn group_head(proto: &str, n: usize) -> String {
+    const W: usize = 34;
+    let label = format!(" {proto} {n} ");
+    let used = 4 + label.chars().count();
+    format!("----{label}{}", "-".repeat(W.saturating_sub(used)))
+}
+
+/// 一行连接记录。三列定宽（本地端口右对齐 5 / 对端左对齐 21 / 状态左对齐 6）。
+///
+/// 全用 ASCII（`->` 而不是 `→`、`----` 而不是 `────`）：CJK 字体里箭头和制表符的
+/// 宽度跟 ASCII 不等，混在等宽行里会把竖列顶歪，那就不像终端了。
+fn conn_line(c: &Conn) -> String {
+    let port = if c.local_port == 0 {
+        "*".to_string()
+    } else {
+        c.local_port.to_string()
+    };
+    let peer = ellipsize(&c.peer, 21);
+    // 状态列定宽 6：名字再长也截断，否则一行多一个字符，整列就歪了。
+    let state: String = short_state(&c.state).chars().take(6).collect();
+    format!("{port:>5} -> {peer:<21} {state:<6}")
+}
+
+/// 全名装不下 6 列，用终端里通行的缩写（CLOSE-WAIT → CLOSEW）。
+fn short_state(s: &str) -> &str {
+    match s {
+        "TIME-WAIT" => "TIMEW",
+        "CLOSE-WAIT" => "CLOSEW",
+        "FIN-WAIT-1" => "FINW1",
+        "FIN-WAIT-2" => "FINW2",
+        "LAST-ACK" => "LASTAK",
+        "SYN-SENT" => "SYNSNT",
+        "SYN-RECV" => "SYNREC",
+        "CLOSING" => "CLOSIN",
+        other => other,
+    }
+}
+
 fn kv(ui: &mut Ui, key: &str, value: &str) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(key).size(11.0).color(theme::FAINT));
@@ -940,6 +1028,75 @@ mod tests {
         // 行的可点区域必须止于按钮左边，否则按钮永远点不动
         assert!(sw.left() > PAD_L + C_NAME, "开关位置异常");
         assert!(sw.width() <= C_SW + 1.0);
+    }
+
+    /// 终端窗体靠等宽字符成像：两行只要长度不等，竖列就歪。
+    #[test]
+    fn conn_lines_are_padded_to_equal_width() {
+        let a = Conn {
+            proto: "tcp".into(),
+            local_port: 80,
+            peer: "1.2.3.4:443".into(),
+            state: "ESTAB".into(),
+            ..Default::default()
+        };
+        let b = Conn {
+            proto: "tcp".into(),
+            local_port: 45678,
+            peer: "101.72.218.197:443".into(),
+            state: "CLOSE-WAIT".into(),
+            ..Default::default()
+        };
+        let (la, lb) = (conn_line(&a), conn_line(&b));
+        assert_eq!(
+            la.chars().count(),
+            lb.chars().count(),
+            "两行列数不等就要歪：{la:?} / {lb:?}"
+        );
+        assert!(la.is_ascii() && lb.is_ascii(), "必须全 ASCII");
+        assert!(lb.contains("CLOSEW"));
+    }
+
+    /// 两个分组头必须右端齐，否则终端里看着像没对齐。
+    #[test]
+    fn group_heads_share_the_same_width() {
+        assert_eq!(
+            group_head("tcp", 18).chars().count(),
+            group_head("udp", 1).chars().count()
+        );
+        assert_eq!(
+            group_head("tcp", 1000).chars().count(),
+            group_head("udp", 7).chars().count()
+        );
+    }
+
+    /// UDP 也必须在终端里出现，对端是 0.0.0.0:* 这种未连接形态。
+    #[test]
+    fn udp_conn_line_is_rendered() {
+        let c = Conn {
+            proto: "udp".into(),
+            local_port: 5353,
+            peer: "0.0.0.0:*".into(),
+            state: "UNCONN".into(),
+            ..Default::default()
+        };
+        let s = conn_line(&c);
+        assert!(s.contains("5353") && s.contains("UNCONN"), "got {s}");
+        assert!(s.is_ascii());
+    }
+
+    /// 超长对端（IPv6）要截断，不能撑破定宽列。
+    #[test]
+    fn long_peer_is_ellipsized() {
+        let c = Conn {
+            proto: "tcp".into(),
+            local_port: 443,
+            peer: "2408:8207:1234:5678:abcd:ef01:2345:6789:443".into(),
+            state: "ESTAB".into(),
+            ..Default::default()
+        };
+        let s = conn_line(&c);
+        assert_eq!(s.chars().count(), conn_line(&Conn::default()).chars().count());
     }
 
     /// 回车与点按钮走同一条路：选中项按回车也要给同样的反馈。
