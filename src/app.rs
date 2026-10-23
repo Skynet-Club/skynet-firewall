@@ -1399,18 +1399,18 @@ fn link_icon(ui: &mut Ui) -> bool {
     if resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(2), theme::FIELD);
     }
-    // 方框：左下角那个「窗口」，右上角留出来给箭头
-    let box_rect = Rect::from_min_max(
-        pos2(rect.left() + 2.0, rect.top() + 7.0),
-        pos2(rect.right() - 7.0, rect.bottom() - 2.0),
-    );
-    p.rect_stroke(box_rect, CornerRadius::same(1), stroke, StrokeKind::Inside);
-    // 箭头：从框心穿出去，带两撇箭头头部
-    let tail = pos2(box_rect.center().x - 1.0, box_rect.center().y + 1.0);
-    let head = pos2(rect.right() - 2.0, rect.top() + 2.0);
-    p.line_segment([tail, head], stroke);
-    p.line_segment([head, pos2(head.x - 5.5, head.y)], stroke);
-    p.line_segment([head, pos2(head.x, head.y + 5.5)], stroke);
+    // 开口方框 + 箭头从缺口穿出（Material 的 open_in_new 形状）。
+    // 框刻意不闭合：右上角留缺口，箭头才像「从里面跳到外面」，
+    // 线条也不会互相交叉——之前那版就是交叉了，20px 下显得碎。
+    let o = rect.min;
+    let pt = |x: f32, y: f32| pos2(o.x + x, o.y + y);
+    p.line_segment([pt(3.0, 17.0), pt(3.0, 6.0)], stroke); // 左边
+    p.line_segment([pt(3.0, 17.0), pt(13.0, 17.0)], stroke); // 下边
+    p.line_segment([pt(13.0, 17.0), pt(13.0, 12.0)], stroke); // 右下短竖
+    p.line_segment([pt(3.0, 6.0), pt(8.0, 6.0)], stroke); // 上边一小段
+    p.line_segment([pt(8.0, 12.0), pt(17.0, 3.0)], stroke); // 箭杆
+    p.line_segment([pt(17.0, 3.0), pt(11.0, 3.0)], stroke); // 箭头横
+    p.line_segment([pt(17.0, 3.0), pt(17.0, 9.0)], stroke); // 箭头竖
     resp.on_hover_text("打开 skynet.club").clicked()
 }
 
