@@ -21,6 +21,8 @@ pub trait Backend {
     fn release(&mut self) -> Result<(), String>;
     fn set_high_risk_guard(&mut self, on: bool) -> Result<(), String>;
     fn high_risk_guard(&self) -> bool;
+    /// 内核记的拦截计数（包数, 字节数）
+    fn counters(&self) -> (u64, u64);
 }
 
 #[cfg(target_os = "linux")]
@@ -110,6 +112,9 @@ pub mod linux {
 
             snap.rule_count = self.guard.rule_count();
             snap.high_risk_guard = self.guard.high_risk_guard();
+            let (pkts, bytes) = self.guard.read_counters();
+            snap.blocked_pkts = pkts;
+            snap.blocked_bytes = bytes;
             snap
         }
 
@@ -142,6 +147,10 @@ pub mod linux {
 
         fn high_risk_guard(&self) -> bool {
             self.guard.high_risk_guard()
+        }
+
+        fn counters(&self) -> (u64, u64) {
+            self.guard.read_counters()
         }
     }
 }
@@ -181,6 +190,9 @@ pub mod unsupported {
         }
         fn high_risk_guard(&self) -> bool {
             false
+        }
+        fn counters(&self) -> (u64, u64) {
+            (0, 0)
         }
     }
 }

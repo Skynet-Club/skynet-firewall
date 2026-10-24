@@ -80,6 +80,14 @@ fn main() {
 
     let mut be = backend();
 
+    if args.iter().any(|a| a == "--dump-counters") {
+        // 排障用：只读内核记的拦截计数，不建表、不采集——否则自己先把表重建了，
+        // 读回来永远是 0，看起来像「计数器不工作」。
+        let (p, b) = be.counters();
+        println!("packets={p} bytes={b}");
+        return;
+    }
+
     // 提权模式才有资格收拾残留（改 nft / 迁 cgroup 都要 root）。
     let stale_notice = if be.is_privileged() {
         fwcore::guard::Guard::recover_if_stale()

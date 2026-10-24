@@ -12,6 +12,12 @@ pub struct Conn {
     pub listen: bool,
     pub up_bps: f64,
     pub down_bps: f64,
+    /// 这条连接累计发/收的字节（内核 bytes_acked / bytes_received）。
+    /// 速率是差分，这两个是绝对值——校准和对账都靠它。
+    #[serde(default)]
+    pub sent: u64,
+    #[serde(default)]
+    pub recv: u64,
 }
 
 /// 一个应用（按可执行文件 + 用户归并，多进程算同一个应用）。
@@ -53,6 +59,12 @@ pub struct Snapshot {
     pub apps: Vec<AppNet>,
     /// 采集出错时告诉界面上的人，而不是静默显示 0。
     pub error: Option<String>,
+    /// 内核计数器：nft 记下的「拦了多少包 / 多少字节」。
+    /// 这是「拦截真的生效」的第三方证据——不是我们数的。
+    #[serde(default)]
+    pub blocked_pkts: u64,
+    #[serde(default)]
+    pub blocked_bytes: u64,
     /// 高危端口防护是否开着
     #[serde(default)]
     pub high_risk_guard: bool,

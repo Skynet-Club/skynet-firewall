@@ -393,6 +393,8 @@ impl Sampler {
                     listen: c.listen(),
                     up_bps: up,
                     down_bps: down,
+                    sent: c.sent,
+                    recv: c.recv,
                 });
             }
         }
@@ -449,7 +451,9 @@ impl Sampler {
             privileged,
             apps,
             error,
-            high_risk_guard: false,
+                        blocked_pkts: 0,
+            blocked_bytes: 0,
+high_risk_guard: false,
             rule_count: 0,
             notice: None,
         }

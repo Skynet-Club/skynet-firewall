@@ -38,6 +38,39 @@ pub const HIGH_RISK_PORTS: &[(u16, &str)] = &[
     (513, "rlogin（明文）"),
 ];
 
+/// 从 `nft -j list table` 的输出里把所有 counter 加起来。
+fn parse_counters(json: &[u8]) -> (u64, u64) {
+    let doc: serde_json::Value = match serde_json::from_slice(json) {
+        Ok(v) => v,
+        Err(_) => return (0, 0),
+    };
+    let mut pkts = 0u64;
+    let mut bytes = 0u64;
+    let mut take = |c: &serde_json::Value| {
+        pkts += c.get("packets").and_then(|v| v.as_u64()).unwrap_or(0);
+        bytes += c.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    };
+    if let Some(items) = doc.get("nftables").and_then(|v| v.as_array()) {
+        for item in items {
+            let Some(rule) = item.get("rule") else { continue };
+            // 真实输出里 counter 是 expr 数组里的一个元素（跟 match/drop 并列），
+            // 不在 rule 顶层。照顶层找的话永远读回 0，而且看起来很"正常"。
+            if let Some(exprs) = rule.get("expr").and_then(|v| v.as_array()) {
+                for e in exprs {
+                    if let Some(c) = e.get("counter") {
+                        take(c);
+                    }
+                }
+            }
+            // 兼容顶层写法（老版本或被手写过的规则）
+            if let Some(c) = rule.get("counter") {
+                take(c);
+            }
+        }
+    }
+    (pkts, bytes)
+}
+
 /// 这个端口是不是高危，命中返回中文说明。
 pub fn high_risk_label(port: u16) -> Option<&'static str> {
     HIGH_RISK_PORTS
@@ -323,6 +356,21 @@ impl Guard {
         Ok(())
     }
 
+    /// 从内核读回规则计数（包数, 字节数）。
+    ///
+    /// 认的是 nft 自己记的账，不是我们数的——这是「拦截真的生效」最便宜的第三方证据。
+    /// 表不存在（没规则 / 没权限）时返回 0，不要当错误。
+    pub fn read_counters(&self) -> (u64, u64) {
+        let out = match Command::new("nft")
+            .args(["-j", "list", "table", "inet", TABLE])
+            .output()
+        {
+            Ok(o) if o.status.success() => o.stdout,
+            _ => return (0, 0),
+        };
+        parse_counters(&out)
+    }
+
     /// 生成要交给 nft 的脚本。空字符串表示「什么都不用建」。
     fn build_script(&self) -> String {
         // 没有任何要挡的东西（既没有应用规则、高危防护也关着）就不建表
@@ -337,9 +385,11 @@ impl Guard {
         script.push_str("  chain out {\n");
         script.push_str("    type filter hook output priority 0; policy accept;\n");
         for key in self.blocked.keys() {
-            // 路径相对 /sys/fs/cgroup 是 fwmon/<h>，所以 level 2
+            // 路径相对 /sys/fs/cgroup 是 fwmon/<h>，所以 level 2。
+            // counter 的两个词让内核自己记账：拦了多少包、多少字节，
+            // 「拦住了」就不再只靠我们口头声明。
             script.push_str(&format!(
-                "    socket cgroupv2 level 2 \"fwmon/{}\" drop\n",
+                "    socket cgroupv2 level 2 \"fwmon/{}\" counter drop\n",
                 cg_name(key)
             ));
         }
@@ -353,7 +403,7 @@ impl Guard {
             script.push_str("  chain in {\n");
             script.push_str("    type filter hook input priority 0; policy accept;\n");
             script.push_str(&format!(
-                "    tcp dport {{ {} }} ct state new drop\n",
+                "    tcp dport {{ {} }} ct state new counter drop\n",
                 ports.join(", ")
             ));
             script.push_str("  }\n");
@@ -478,6 +528,29 @@ fn read_cgroup(pid: i32) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// nft -j 的计数解析：多个规则要累加，坏输入不能 panic。
+    #[test]
+    fn counters_are_summed_and_robust() {
+        // 这段是 `nft -j list table inet fwmon` 的**真实**输出结构：
+        // counter 在 expr 数组里，跟 match/drop 并列。之前按 rule 顶层找，
+        // 单测绿、真机读回 0——所以这里必须用真结构。
+        let j = br#"{"nftables": [
+          {"metainfo": {"version": "1.1.6"}},
+          {"table": {"family": "inet", "name": "fwmon", "handle": 15}},
+          {"rule": {"family": "inet", "table": "fwmon", "chain": "in", "handle": 2,
+            "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 3389}},
+                     {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": "new"}},
+                     {"counter": {"packets": 3, "bytes": 180}},
+                     {"drop": null}]}},
+          {"rule": {"expr": [{"counter": {"packets": 7, "bytes": 420}}, {"drop": null}]}}
+        ]}"#;
+        assert_eq!(parse_counters(j), (10, 600), "expr 里的 counter 要读出来并累加");
+
+        assert_eq!(parse_counters(b""), (0, 0), "空输入不能 panic");
+        assert_eq!(parse_counters(b"not json"), (0, 0), "坏 JSON 不能 panic");
+        assert_eq!(parse_counters(br#"{"nftables":[]}"#), (0, 0));
+    }
+
     /// 高危端口清单：远程控制/明文类要命中，SSH 和正常服务不能误伤。
     #[test]
     fn high_risk_port_list_is_sane() {
@@ -544,20 +617,13 @@ mod tests {
     #[test]
     fn nft_script_only_ever_drops_our_own_cgroups() {
         let mut g = Guard::new();
+        g.high_risk_guard = false; // 只看 out 链
         g.blocked.insert("/usr/bin/x#0".into(), vec![]);
-        let mut script = String::new();
-        script.push_str(&format!("table inet {TABLE} {{\n"));
-        script.push_str("  chain out {\n");
-        script.push_str("    type filter hook output priority 0; policy accept;\n");
-        for key in g.blocked.keys() {
-            script.push_str(&format!(
-                "    socket cgroupv2 level 2 \"fwmon/{}\" drop\n",
-                cg_name(key)
-            ));
-        }
-        script.push_str("  }\n}\n");
+        // 用真实生成函数，别再手抄一份规则串——抄本改了、正本没改，测试还是绿的
+        let script = g.build_script();
         assert!(script.contains("policy accept"), "默认策略必须是放行");
         assert_eq!(script.matches("drop").count(), 1, "只 drop 点过的那个 cgroup");
         assert!(script.contains(&format!("fwmon/{}", cg_name("/usr/bin/x#0"))));
+        assert!(script.contains("counter"), "要有内核计数器：\n{script}");
     }
 }

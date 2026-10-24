@@ -745,12 +745,27 @@ impl Sentinel {
                         // 统计用「规则数」而不是「当前生效数」：
                         // 应用没开着时规则还在，数字不该跟着跳。
                         if self.snap.rule_count > 0 {
+                            // 带上内核计数：拦住了没有、拦了多少，nft 自己记得比我们清楚
+                            let hit = if self.snap.blocked_pkts > 0 {
+                                format!(
+                                    " · 拦 {} 包 / {}",
+                                    compact_num(self.snap.blocked_pkts),
+                                    crate::model::human_bytes(self.snap.blocked_bytes)
+                                )
+                            } else {
+                                String::new()
+                            };
                             ui.label(
-                                RichText::new(format!("已拦截 {} ", self.snap.rule_count))
+                                RichText::new(format!("已拦截 {}{hit} ", self.snap.rule_count))
                                     .size(11.0)
                                     .color(theme::WARN),
                             )
-                            .on_hover_text("规则存在磁盘上，关掉界面或重启后仍然生效");
+                            .on_hover_text(format!(
+                                "规则存在磁盘上，关掉界面或重启后仍然生效。\n\
+                                 内核计数器：{} 个包 / {} 字节（nft 记的，不是本程序数的）",
+                                compact_num(self.snap.blocked_pkts),
+                                crate::model::human_bytes(self.snap.blocked_bytes)
+                            ));
                         }
 
                         if !self.snap.privileged && self.snap.error.is_none() {
@@ -1785,6 +1800,17 @@ fn ports_detail(ports: &[u16]) -> String {
     }
 }
 
+/// 包数的短格式：1234 → `1.2k`，免得顶栏被一串数字撑开。
+fn compact_num(n: u64) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    }
+}
+
 /// 终端行尾的速率：短到只占 6 列。0 显示成 `-`，免得一串 0 晃眼。
 fn rate_short(bps: f64) -> String {
     if bps < 1.0 {
@@ -1906,7 +1932,9 @@ mod tests {
                 },
             ],
             error: None,
-            high_risk_guard: true,
+                        blocked_pkts: 0,
+            blocked_bytes: 0,
+high_risk_guard: true,
             rule_count: 0,
             notice: None,
         }
@@ -2030,6 +2058,15 @@ mod tests {
         assert!(matches!(kill_step(Some(&expired), "k1", now), KillStep::Arm(_)));
         // 上膛的是别的应用 → 不能替它开火
         assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
+    }
+
+    /// 顶栏包数短格式
+    #[test]
+    fn compact_num_formats() {
+        assert_eq!(compact_num(0), "0");
+        assert_eq!(compact_num(999), "999");
+        assert_eq!(compact_num(1234), "1.2k");
+        assert_eq!(compact_num(1_500_000), "1.5M");
     }
 
     /// 端口多了要折叠，否则详情卡那一行被逗号撑爆。

@@ -1,5 +1,20 @@
 # 更新日志
 
+## 1.0.35
+
+这一版不加功能，加的是「凭什么信这些数字」。
+
+- nft 规则带 `counter`：拦了多少包、多少字节由内核记账，界面顶栏直接读它。
+  `fwhelper --dump-counters` 可单独查（只读，不建表）
+- 新增 `scripts/verify.sh`（sudo 跑，8 项）：新连接三态对照、**已建立的长连接在规则生效后
+  继续传输**（`ct state new` 的意义）、内核计数增长且与程序读回一致、收尾无残留表
+- 新增 `scripts/calibrate.sh` + `scripts/pcap_bytes.py`：应用层 / tcpdump / 内核三方对账。
+  实测 20 MB 传输误差 1 字节，结论和口径写进 README
+- `Conn` 补 `sent`/`recv` 两个累计字节字段：速率是差分，对账要绝对值。
+  之前每条连接只有速率，根本没法跟抓包和 curl 对账
+- 修：nft 的 `counter` 在 JSON 的 `rule.expr[]` 数组里，不在 `rule` 顶层。
+  照顶层解析会永远读回 0，而单测因为喂的是想当然的结构、一直是绿的
+
 ## 1.0.34
 
 - 新增高危端口预警与默认拦截。清单：3389(RDP)、5900/5901(VNC)、5938(TeamViewer)、
