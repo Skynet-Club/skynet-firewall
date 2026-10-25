@@ -128,6 +128,8 @@ pub struct Sentinel {
     quitting: bool,
     /// QA：到这个时刻自动隐藏一次用户界面（FWMON_QA_HIDE=秒数）
     qa_hide_at: Option<std::time::Instant>,
+    /// 标题栏左侧的应用图标。第一次画时解码，之后复用同一个纹理。
+    icon_tex: Option<egui::TextureHandle>,
 }
 
 /// 用户点关闭时该怎么处理
@@ -289,6 +291,7 @@ impl Sentinel {
                 .map(|secs| {
                     std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.0))
                 }),
+            icon_tex: None,
         }
     }
 
@@ -320,12 +323,9 @@ impl Sentinel {
             conn_tab: ConnTab::default(),
             tray_rx: None,
             quitting: false,
-            qa_hide_at: std::env::var("FWMON_QA_HIDE")
-                .ok()
-                .and_then(|s| s.parse::<f64>().ok())
-                .map(|secs| {
-                    std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.0))
-                }),
+            // 测试里不读环境变量：同一份代码要跑出同样的行为
+            qa_hide_at: None,
+            icon_tex: None,
         }
     }
 
@@ -710,6 +710,13 @@ impl Sentinel {
                 }
 
                 ui.horizontal_centered(|ui| {
+                    // 应用图标：跟 Dock/托盘同一个图，只是这里画在标题行里
+                    let tex = self
+                        .icon_tex
+                        .get_or_insert_with(|| load_app_icon(ui.ctx()))
+                        .clone();
+                    ui.add(egui::Image::new((tex.id(), egui::vec2(17.0, 17.0))));
+                    ui.add_space(6.0);
                     ui.label(RichText::new("天网哨兵").size(12.5).color(theme::TEXT));
                     // 域名本身就是入口：平时跟副标题同灰度，悬停提亮、光标变手型。
                     // 颜色必须在绘制前定，而悬停结果绘制后才有——所以用上一帧的
@@ -1448,6 +1455,28 @@ impl eframe::App for Sentinel {
         }
         self.draw(ui);
     }
+}
+
+/// 解码内置的应用图标，做成纹理。
+///
+/// 用 64×64 的 PNG 而不是 16×16：这块屏幕是 2 倍缩放，17px 的点位实际要 34 像素。
+/// 图标本身是矢量，重新导出只要 `rsvg-convert -w 64 -h 64` 一条命令。
+fn load_app_icon(ctx: &egui::Context) -> egui::TextureHandle {
+    const PNG: &[u8] = include_bytes!("../assets/icon-64.png");
+
+    let img = (|| {
+        let mut reader = png::Decoder::new(PNG).read_info().ok()?;
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).ok()?;
+        Some(egui::ColorImage::from_rgba_unmultiplied(
+            [info.width as usize, info.height as usize],
+            &buf[..info.buffer_size()],
+        ))
+    })();
+
+    // 解码失败不能让整个界面起不来：画个空占位就行。
+    let img = img.unwrap_or_else(|| egui::ColorImage::filled([64, 64], egui::Color32::TRANSPARENT));
+    ctx.load_texture("app-icon", img, egui::TextureOptions::LINEAR)
 }
 
 /// 画表头，返回被点中的排序列（没点返回 None）。

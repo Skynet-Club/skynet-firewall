@@ -1,6 +1,6 @@
 [package]
 name = "skynet-firewall"
-version = "1.0.36"
+version = "1.0.37"
 edition = "2021"
 license = "MIT"
 description = "天网哨兵 — 联网进程观测与按应用拦截"
@@ -25,3 +25,5 @@ serde_json = "1"
 # 托盘：纯 Rust 走 D-Bus StatusNotifierItem，不引 GTK
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 libc = "0.2"
+# 标题栏那个小图标：只要解码一张 64×64 PNG，不值得引 image
+png = "0.17"
