@@ -1426,6 +1426,18 @@ impl Sentinel {
     }
 }
 
+/// 把窗口「收进托盘」——Wayland 上其实是最小化。
+///
+/// winit 0.30 的 wayland 后端：
+///   set_visible(false)  → 空实现（源码注释：Not possible on Wayland）
+///   set_minimized(false) / focus_window() → 同样被忽略
+/// 所以以前发 Visible(false) 在 GNOME/Wayland 上什么都不会发生 ——「点 × 没反应」就是这个。
+/// X11 上 Visible(false) 仍然有效，两条都发。
+fn hide_to_tray(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+}
+
 impl eframe::App for Sentinel {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.handle_tray(ui.ctx());
@@ -1439,7 +1451,7 @@ impl eframe::App for Sentinel {
                 CloseAction::Hide => {
                     // 吃掉这次关闭请求，改成隐藏
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    hide_to_tray(ui.ctx());
                 }
             }
         }
@@ -1449,8 +1461,8 @@ impl eframe::App for Sentinel {
         if let Some(at) = self.qa_hide_at {
             if std::time::Instant::now() >= at {
                 self.qa_hide_at = None;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                eprintln!("QA: 已隐藏窗口");
+                hide_to_tray(ui.ctx());
+                eprintln!("QA: 已收窗口（Wayland 下是最小化）");
             }
         }
         self.draw(ui);

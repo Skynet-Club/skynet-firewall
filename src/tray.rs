@@ -39,21 +39,39 @@ impl ksni::Tray for Tray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        // 左键点图标 = 叫回窗口
-        let _ = self.tx.send(TrayCmd::Show);
+        // 左键点图标 = 叫回窗口（Wayland 下叫不回来，就别发注定没结果的命令）
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            let _ = self.tx.send(TrayCmd::Show);
+        }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
-            StandardItem {
-                label: "显示窗口".into(),
-                activate: Box::new(|t: &mut Self| {
-                    let _ = t.tx.send(TrayCmd::Show);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
+        let mut items: Vec<MenuItem<Self>> = Vec::new();
+        // Wayland 下程序既藏不起窗口也叫不回来（winit 的 set_visible/set_minimized(false)/
+        // focus_window 都是空实现），画一个「显示窗口」只会变成第二个「点了没反应」。
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            items.push(
+                StandardItem {
+                    label: "显示窗口".into(),
+                    activate: Box::new(|t: &mut Self| {
+                        let _ = t.tx.send(TrayCmd::Show);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        } else {
+            items.push(
+                StandardItem {
+                    label: "窗口在 dash 里，点图标找回".into(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(MenuItem::Separator);
+        items.push(
             StandardItem {
                 label: "退出".into(),
                 activate: Box::new(|t: &mut Self| {
@@ -62,7 +80,8 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
-        ]
+        );
+        items
     }
 }
 
