@@ -22,6 +22,16 @@ pub enum TrayCmd {
 
 struct Tray {
     tx: Sender<TrayCmd>,
+    /// 叫醒界面用：菜单点了必须自己 request_repaint，
+    /// 否则「有变化才重绘」的界面根本不处理这条命令（表现就是点了没反应）。
+    ctx: egui::Context,
+}
+
+impl Tray {
+    fn fire(&self, cmd: TrayCmd) {
+        let _ = self.tx.send(cmd);
+        self.ctx.request_repaint();
+    }
 }
 
 impl ksni::Tray for Tray {
@@ -41,7 +51,7 @@ impl ksni::Tray for Tray {
     fn activate(&mut self, _x: i32, _y: i32) {
         // 左键点图标 = 叫回窗口（Wayland 下叫不回来，就别发注定没结果的命令）
         if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            let _ = self.tx.send(TrayCmd::Show);
+            self.fire(TrayCmd::Show);
         }
     }
 
@@ -53,9 +63,7 @@ impl ksni::Tray for Tray {
             items.push(
                 StandardItem {
                     label: "显示窗口".into(),
-                    activate: Box::new(|t: &mut Self| {
-                        let _ = t.tx.send(TrayCmd::Show);
-                    }),
+                    activate: Box::new(|t: &mut Self| t.fire(TrayCmd::Show)),
                     ..Default::default()
                 }
                 .into(),
@@ -74,9 +82,7 @@ impl ksni::Tray for Tray {
         items.push(
             StandardItem {
                 label: "退出".into(),
-                activate: Box::new(|t: &mut Self| {
-                    let _ = t.tx.send(TrayCmd::Quit);
-                }),
+                activate: Box::new(|t: &mut Self| t.fire(TrayCmd::Quit)),
                 ..Default::default()
             }
             .into(),
@@ -88,9 +94,9 @@ impl ksni::Tray for Tray {
 /// 启动托盘，返回接收命令的通道。
 /// 桌面没有 SNI 宿主时返回 None —— 那就老老实实关窗口即退出，
 /// 免得用户关了窗口却找不到入口。
-pub fn start() -> Option<Receiver<TrayCmd>> {
+pub fn start(ctx: egui::Context) -> Option<Receiver<TrayCmd>> {
     let (tx, rx) = channel();
-    match ksni::blocking::TrayMethods::spawn(Tray { tx }) {
+    match ksni::blocking::TrayMethods::spawn(Tray { tx, ctx }) {
         Ok(_handle) => Some(rx),
         Err(e) => {
             eprintln!("托盘起不来（{e}），关窗口将直接退出");

@@ -1456,6 +1456,13 @@ impl eframe::App for Sentinel {
             }
         }
 
+        // 键盘兜底：Ctrl+Q 真退出（摘规则、退 helper）。
+        // 鼠标/托盘都有可能失灵，至少留一条一定能走的路。
+        if ui.ctx().input(|i| i.modifiers.command && i.key_pressed(egui::Key::Q)) {
+            self.shutdown();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
         // QA：等几秒自动走一次「隐藏」，好让脚本验证收进托盘后还能叫回来。
         // 跟点 X 走的是同一条分支。
         if let Some(at) = self.qa_hide_at {

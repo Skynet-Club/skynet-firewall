@@ -10,7 +10,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    let tray_rx = fwcore::tray::start();
+
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -31,7 +31,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = Sentinel::new(cc);
-            app.attach_tray(tray_rx);
+            // 托盘拿着 ctx：点菜单自己叫醒界面，不靠常驻心跳
+            app.attach_tray(fwcore::tray::start(cc.egui_ctx.clone()));
             Ok(Box::new(app))
         }),
     );
