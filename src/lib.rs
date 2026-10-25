@@ -11,4 +11,5 @@ pub mod model;
 pub mod platform;
 pub mod sample;
 pub mod theme;
+pub mod tray;
 pub mod vendor;

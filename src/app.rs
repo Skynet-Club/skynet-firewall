@@ -122,6 +122,21 @@ pub struct Sentinel {
     total: Wave,
     /// 连接区当前页签（tcp / udp）。
     conn_tab: ConnTab,
+    /// 托盘菜单发来的命令。None = 没有托盘（桌面不支持 SNI）。
+    tray_rx: Option<std::sync::mpsc::Receiver<crate::tray::TrayCmd>>,
+    /// 真的要退出（来自托盘菜单）。关窗口默认只是收到托盘。
+    quitting: bool,
+    /// QA：到这个时刻自动隐藏一次用户界面（FWMON_QA_HIDE=秒数）
+    qa_hide_at: Option<std::time::Instant>,
+}
+
+/// 用户点关闭时该怎么处理
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    /// 摘规则、退采集器、真的结束进程
+    Exit,
+    /// 收进托盘，采集和拦截继续
+    Hide,
 }
 
 #[derive(Default)]
@@ -266,6 +281,14 @@ impl Sentinel {
             user_picked: false,
             total: Wave::default(),
             conn_tab: ConnTab::default(),
+            tray_rx: None,
+            quitting: false,
+            qa_hide_at: std::env::var("FWMON_QA_HIDE")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|secs| {
+                    std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.0))
+                }),
         }
     }
 
@@ -295,6 +318,74 @@ impl Sentinel {
             pinned: None,
             total: Wave::default(),
             conn_tab: ConnTab::default(),
+            tray_rx: None,
+            quitting: false,
+            qa_hide_at: std::env::var("FWMON_QA_HIDE")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|secs| {
+                    std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.0))
+                }),
+        }
+    }
+
+    /// 托盘起好了，把命令通道接进来。
+    pub fn attach_tray(&mut self, rx: Option<std::sync::mpsc::Receiver<crate::tray::TrayCmd>>) {
+        self.tray_rx = rx;
+    }
+
+    /// 关窗口该干什么。有托盘就收进去，没托盘只能退出——
+    /// 否则用户关了窗口却找不到任何入口回来。
+    fn close_action(&self) -> CloseAction {
+        if self.quitting || self.tray_rx.is_none() {
+            CloseAction::Exit
+        } else {
+            CloseAction::Hide
+        }
+    }
+
+    /// 处理托盘菜单与「第二个实例叫你」的信号。
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        use crate::tray::TrayCmd;
+
+        // 另一个实例启动时发的 SIGUSR1：把窗口叫回来
+        if crate::tray::take_wake() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        // 先把命令收出来，别在持有 self.tray_rx 借用的时候调 &mut self 的方法
+        let mut cmds = Vec::new();
+        if let Some(rx) = self.tray_rx.as_ref() {
+            for _ in 0..8 {
+                match rx.try_recv() {
+                    Ok(c) => cmds.push(c),
+                    Err(_) => break,
+                }
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                TrayCmd::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCmd::Quit => {
+                    self.quitting = true;
+                    self.shutdown();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// 真退出：摘规则、退采集器。关窗口（收到托盘）不走这里。
+    fn shutdown(&mut self) {
+        if let Some(h) = self.helper.as_mut() {
+            let _ = h.send(&Cmd::Release);
+            let _ = h.send(&Cmd::Quit);
         }
     }
 
@@ -1330,11 +1421,29 @@ impl Sentinel {
 
 impl eframe::App for Sentinel {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        // 关窗口前把规则摘掉，绝不给系统留一张拦人的表。
+        self.handle_tray(ui.ctx());
+
+        // 关窗口分两种：
+        //   托盘菜单「退出」→ 摘规则、退 helper、真退出
+        //   点标题栏的 X    → 收到托盘，采集和拦截继续跑（防火墙本该常驻）
         if ui.ctx().input(|i| i.viewport().close_requested()) {
-            if let Some(h) = self.helper.as_mut() {
-                let _ = h.send(&Cmd::Release);
-                let _ = h.send(&Cmd::Quit);
+            match self.close_action() {
+                CloseAction::Exit => self.shutdown(),
+                CloseAction::Hide => {
+                    // 吃掉这次关闭请求，改成隐藏
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+            }
+        }
+
+        // QA：等几秒自动走一次「隐藏」，好让脚本验证收进托盘后还能叫回来。
+        // 跟点 X 走的是同一条分支。
+        if let Some(at) = self.qa_hide_at {
+            if std::time::Instant::now() >= at {
+                self.qa_hide_at = None;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                eprintln!("QA: 已隐藏窗口");
             }
         }
         self.draw(ui);
@@ -2058,6 +2167,23 @@ high_risk_guard: true,
         assert!(matches!(kill_step(Some(&expired), "k1", now), KillStep::Arm(_)));
         // 上膛的是别的应用 → 不能替它开火
         assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
+    }
+
+    /// 关窗口的行为：有托盘收进去，没托盘只能退出。
+    /// 这条判错了就是「关了窗口再也找不到」或者「想常驻却退出了」。
+    #[test]
+    fn close_hides_only_when_a_tray_exists() {
+        let mut app = Sentinel::for_test(Snapshot::default());
+        app.tray_rx = None;
+        assert_eq!(app.close_action(), CloseAction::Exit, "没托盘时必须退出");
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.tray_rx = Some(rx);
+        assert_eq!(app.close_action(), CloseAction::Hide, "有托盘时应收进去");
+
+        // 托盘菜单点了退出
+        app.quitting = true;
+        assert_eq!(app.close_action(), CloseAction::Exit, "主动退出时不能拦");
     }
 
     /// 顶栏包数短格式

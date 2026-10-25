@@ -1,6 +1,6 @@
 [package]
 name = "skynet-firewall"
-version = "1.0.35"
+version = "1.0.36"
 edition = "2021"
 license = "MIT"
 description = "天网哨兵 — 联网进程观测与按应用拦截"
@@ -22,3 +22,6 @@ eframe = "0.36"
 egui = "0.36"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 托盘：纯 Rust 走 D-Bus StatusNotifierItem，不引 GTK
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+libc = "0.2"
