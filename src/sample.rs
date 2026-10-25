@@ -451,9 +451,9 @@ impl Sampler {
             privileged,
             apps,
             error,
-                        blocked_pkts: 0,
+            blocked_pkts: 0,
             blocked_bytes: 0,
-high_risk_guard: false,
+            high_risk_guard: false,
             rule_count: 0,
             notice: None,
         }

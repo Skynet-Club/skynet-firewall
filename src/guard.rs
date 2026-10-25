@@ -87,6 +87,23 @@ pub const PID_FILE: &str = "/var/lib/skynet-firewall/helper.pid";
 /// 那个记的是「崩了以后怎么把进程搬回去」，这个记的是「用户想让谁断网」。
 pub const RULES_FILE: &str = "/var/lib/skynet-firewall/rules.json";
 
+/// 解析 rules.json：返回（拦截规则, 高危防护开关）。
+///
+/// 开关用 `Option` 是刻意的：老版本的文件里没有这个键，调用方据此退回默认「开」，
+/// 而不是把它当成「用户关过」——升级不该悄悄改掉用户的安全设置。
+fn parse_rules_doc(text: &str) -> (std::collections::HashSet<String>, Option<bool>) {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (std::collections::HashSet::new(), None);
+    };
+    let rules = doc
+        .get("rules")
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default();
+    let guard = doc.get("high_risk_guard").and_then(|v| v.as_bool());
+    (rules, guard)
+}
+
 #[derive(Default)]
 pub struct Guard {
     /// key → 被阻断时搬进 cgroup 的 pid
@@ -101,21 +118,20 @@ pub struct Guard {
 
 impl Guard {
     pub fn new() -> Self {
+        let (rules, guard_on) = Self::read_rules();
         Self {
             blocked: HashMap::new(),
             origins: HashMap::new(),
-            rules: Self::load_rules(),
-            high_risk_guard: true,
+            rules,
+            // 老版本的 rules.json 没有这个字段，缺省仍是「开」——默认拦截是产品取向，
+            // 不能因为升级把用户的防护悄悄关掉。
+            high_risk_guard: guard_on.unwrap_or(true),
         }
     }
 
-    fn load_rules() -> std::collections::HashSet<String> {
+    fn read_rules() -> (std::collections::HashSet<String>, Option<bool>) {
         std::fs::read_to_string(RULES_FILE)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|doc| doc.get("rules").cloned())
-            .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
-            .map(|v| v.into_iter().collect())
+            .map(|t| parse_rules_doc(&t))
             .unwrap_or_default()
     }
 
@@ -123,12 +139,22 @@ impl Guard {
         if let Some(dir) = Path::new(RULES_FILE).parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let list: Vec<&String> = self.rules.iter().collect();
-        let doc = serde_json::json!({ "version": 1, "rules": list });
-        if let Err(e) = std::fs::write(RULES_FILE, doc.to_string()) {
+        if let Err(e) = std::fs::write(RULES_FILE, self.rules_doc().to_string()) {
             // 非特权模式下写不了 /var/lib，不是致命错误，规则只是这次运行有效
             eprintln!("持久化规则失败：{e}");
         }
+    }
+
+    /// rules.json 的内容。写盘和测试共用这一份，避免「测试里手抄一份结构、
+    /// 正本写了另一个键」这种自洽型绿灯。
+    fn rules_doc(&self) -> serde_json::Value {
+        let list: Vec<&String> = self.rules.iter().collect();
+        // 高危防护的开关也归这里：它和「拦谁」一样是用户的意图，重启后该保持原样
+        serde_json::json!({
+            "version": 1,
+            "rules": list,
+            "high_risk_guard": self.high_risk_guard,
+        })
     }
 
     pub fn high_risk_guard(&self) -> bool {
@@ -138,6 +164,8 @@ impl Guard {
     /// 开关高危端口防护。改完立刻重写表，不等下一次快照。
     pub fn set_high_risk_guard(&mut self, on: bool) -> Result<(), String> {
         self.high_risk_guard = on;
+        // 意图先落盘：nft 万一失败，重启后界面读回来的仍是用户选的那个值
+        self.save_rules();
         self.apply()
     }
 
@@ -602,6 +630,35 @@ mod tests {
 
         g.rules.remove("/usr/bin/wechat#1000");
         assert_eq!(g.rule_count(), 0);
+    }
+
+    /// 高危防护开关要能跨重启：用户关掉之后不许自己弹回「开」，
+    /// 老版本文件没有这个字段时又必须保持默认开（不能当成关过）。
+    #[test]
+    fn high_risk_switch_round_trips_through_rules_file() {
+        // 老格式：只有 rules，没有 high_risk_guard
+        let (rules, on) = parse_rules_doc(r#"{"version":1,"rules":["/usr/bin/wechat#1000"]}"#);
+        assert_eq!(rules.len(), 1, "规则本身仍要读出来");
+        assert_eq!(on, None, "缺字段必须回 None，让调用方退回默认开");
+
+        // 用户关掉之后写进去的样子
+        let (rules, on) = parse_rules_doc(r#"{"version":1,"rules":[],"high_risk_guard":false}"#);
+        assert!(rules.is_empty());
+        assert_eq!(on, Some(false), "关掉的状态要读得回来");
+
+        // 坏文件不能 panic，也不能当成「关」
+        let (rules, on) = parse_rules_doc("not json");
+        assert!(rules.is_empty());
+        assert_eq!(on, None);
+
+        // 写出去的文档必须带这个键（读回来能对上）
+        let mut g = Guard::new();
+        g.high_risk_guard = false;
+        assert_eq!(
+            parse_rules_doc(&g.rules_doc().to_string()).1,
+            Some(false),
+            "写盘用的文档必须能被同一个解析器读回"
+        );
     }
 
     #[test]

@@ -110,6 +110,10 @@ pub struct Sentinel {
     conn_sort: ConnSort,
     /// 列表按什么排序（点表头切换；Flow 是采集端给的顺序）
     sort_by: SortBy,
+    /// 「带宽」排序冻结下来的顺序：key → 点表头那一刻的带宽。
+    /// 排序键必须单调，否则每秒重排，用户点按钮时那一行已经移位了
+    /// （本项目踩过：点击落到了已经移到该位置的其他行）。
+    rate_order: HashMap<String, f64>,
     last_snap_ts: u64,
     /// 最近一次操作的结果，显示在底部，别让人猜「点下去到底成没成」。
     notice: Option<(String, Color32)>,
@@ -278,6 +282,7 @@ impl Sentinel {
             link_hot: false,
             conn_sort: ConnSort::default(),
             sort_by: SortBy::default(),
+            rate_order: HashMap::new(),
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -315,6 +320,7 @@ impl Sentinel {
             link_hot: false,
             conn_sort: ConnSort::default(),
             sort_by: SortBy::default(),
+            rate_order: HashMap::new(),
             last_snap_ts: 0,
             notice: None,
             user_picked: false,
@@ -594,30 +600,35 @@ impl Sentinel {
                 jump,
             )
         });
+        // 键盘只看「表格实际显示的那份顺序」：过了筛子的行 + 当前排序方式。
+        // 以前走的是采集端的累计流量序，点了表头改名序之后 ↓ 会跳到视觉上不相邻的行。
+        // 克隆一份是因为同一个函数后面要改 self（提示、选中），借用会打架；
+        // 应用数是几十条，每秒一次不值一提。
+        let q = self.query.trim().to_lowercase();
+        let visible: Vec<AppNet> = visible_apps(
+            &self.snap.apps,
+            &q,
+            self.only_active,
+            self.only_others,
+            self.sort_by,
+            &self.rate_order,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+
         if enter {
             // 回车与点开关走同一段逻辑，两处行为不会走偏。
             if let Some(sel) = self.selected.clone() {
-                let q = self.query.trim().to_lowercase();
-                let visible = self
-                    .snap
-                    .apps
-                    .iter()
-                    .find(|a| a.key == sel)
-                    .map(|a| matches_filter(a, &q, self.only_active, self.only_others));
-                match visible {
+                match visible.iter().find(|a| a.key == sel) {
+                    Some(app) => self.toggle_block(app),
                     // 选中的行被搜索筛掉了就别动手：眼睛看不见的东西不该被拦。
-                    Some(false) => {
-                        self.notice =
-                            Some(("选中的行已被筛掉，先选中看得见的行".into(), theme::WARN));
-                    }
-                    Some(true) => {
-                        if let Some(app) =
-                            self.snap.apps.iter().find(|a| a.key == sel).cloned()
-                        {
-                            self.toggle_block(&app);
+                    None => {
+                        if self.snap.apps.iter().any(|a| a.key == sel) {
+                            self.notice =
+                                Some(("选中的行已被筛掉，先选中看得见的行".into(), theme::WARN));
                         }
                     }
-                    None => {}
                 }
             }
             return;
@@ -625,7 +636,7 @@ impl Sentinel {
         if !down && !up && jump.is_none() {
             return;
         }
-        let keys: Vec<String> = self.snap.apps.iter().map(|a| a.key.clone()).collect();
+        let keys: Vec<String> = visible.iter().map(|a| a.key.clone()).collect();
         if keys.is_empty() {
             return;
         }
@@ -1019,6 +1030,17 @@ impl Sentinel {
         ui.add_space(6.0);
         if let Some(next) = header_row(ui, wave_w, self.sort_by) {
             self.sort_by = next;
+            // 点「带宽」时把这一刻的数值冻下来：数字仍每秒刷新，行序不再跟着变。
+            // 否则排序键是瞬时的，每秒重排一次，用户点按钮那一行已经移位了。
+            self.rate_order = if next == SortBy::Rate {
+                self.snap
+                    .apps
+                    .iter()
+                    .map(|a| (a.key.clone(), a.bps()))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
         }
 
         let mut clicked_row: Option<String> = None;
@@ -1026,13 +1048,14 @@ impl Sentinel {
         // 三个筛子：搜索词（名字/厂商/用户）、有流量、只看他人。
         // 过滤只影响显示，不影响采集与拦截状态。
         let q = self.query.trim().to_lowercase();
-        let mut visible: Vec<&AppNet> = self
-            .snap
-            .apps
-            .iter()
-            .filter(|a| matches_filter(a, &q, self.only_active, self.only_others))
-            .collect();
-        sort_apps(&mut visible, self.sort_by);
+        let visible = visible_apps(
+            &self.snap.apps,
+            &q,
+            self.only_active,
+            self.only_others,
+            self.sort_by,
+            &self.rate_order,
+        );
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1573,9 +1596,8 @@ fn cell_text(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32, right:
     } else {
         (pos2(x, y), Align2::LEFT_CENTER)
     };
-    // 手动截断：egui 的 painter.text 不做省略号，长路径会捅到下一列去。
-    let max_chars = (w / (size * 0.62)).max(3.0) as usize;
-    let shown = ellipsize(text, max_chars);
+    // 手动截断：egui 的 painter.text 不做省略号，长文本会捅到下一列去。
+    let shown = fit_text(text, w, size);
     ui.painter()
         .text(pos, align, shown, FontId::proportional(size), color);
 }
@@ -1591,13 +1613,40 @@ fn cell_num(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32) {
     );
 }
 
-fn ellipsize(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
+/// 一个字符在给定字号下的大致宽度。
+///
+/// ASCII 按 0.62×size 估（现行字体实测口径），其余（中文、CJK 标点、全角符号）
+/// 按 1.0×size —— 按拉丁宽度数中文会让定宽列整列失守：`微信开发者工具` 这种
+/// 名字用拉丁口径截到 20 字，实际画出来宽 240px，而列只有 154px，直接压到「厂商」上。
+fn char_w(c: char, size: f32) -> f32 {
+    if c.is_ascii() {
+        size * 0.62
+    } else {
+        size
+    }
+}
+
+/// 把文本截到 w 像素以内，超出部分用 ASCII `..` 收尾。
+///
+/// 不能用 `…`：它在 CJK 字体里是全角，宽度约翻倍，会把右边的状态列顶歪
+/// （连接列表那一列早就是这个结论，这里统一口径）。
+fn fit_text(s: &str, w: f32, size: f32) -> String {
+    if s.chars().map(|c| char_w(c, size)).sum::<f32>() <= w {
         return s.to_string();
     }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
-    out.push('…');
+    // 先给 ".." 留出位置，再往里塞字符，保证结果严格不超过 w。
+    let budget = (w - 2.0 * char_w('.', size)).max(0.0);
+    let mut used = 0.0;
+    let mut out = String::new();
+    for c in s.chars() {
+        let cw = char_w(c, size);
+        if used + cw > budget {
+            break;
+        }
+        used += cw;
+        out.push(c);
+    }
+    out.push_str("..");
     out
 }
 
@@ -1849,15 +1898,41 @@ fn dir_chip(ui: &mut Ui, label: &str, selected: bool, color: Color32) -> bool {
     resp.on_hover_text("按这个方向排序").clicked()
 }
 
+/// 表格此刻实际显示的行：先过筛子，再按当前排序方式排。
+/// 键盘导航和表格绘制共用这一份，两处顺序不会再分叉
+/// （踩过：点了表头改名序，按 ↓ 却按采集端的顺序跳）。
+fn visible_apps<'a>(
+    apps: &'a [AppNet],
+    q: &str,
+    only_active: bool,
+    only_others: bool,
+    by: SortBy,
+    frozen: &HashMap<String, f64>,
+) -> Vec<&'a AppNet> {
+    let mut list: Vec<&AppNet> = apps
+        .iter()
+        .filter(|a| matches_filter(a, q, only_active, only_others))
+        .collect();
+    sort_apps(&mut list, by, frozen);
+    list
+}
+
 /// 按当前排序方式整理可见行。
 /// Flow 不动——采集端已经按累计流量排好，那是稳定的默认顺序。
-fn sort_apps(list: &mut [&AppNet], by: SortBy) {
+fn sort_apps(list: &mut [&AppNet], by: SortBy, frozen: &HashMap<String, f64>) {
     match by {
         SortBy::Flow => {}
         SortBy::Name => {
             list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         }
-        SortBy::Rate => list.sort_by(|a, b| b.bps().total_cmp(&a.bps())),
+        // 用点表头那一刻冻下来的值排序，不用实时 bps：实时值每秒都在变，
+        // 行序跟着跳，用户点按钮时会点到已经移位的那一行。
+        // 点之后才出现的应用不在冻结表里，退回它自己的实时值（只影响新行插在哪）。
+        SortBy::Rate => list.sort_by(|a, b| {
+            let va = frozen.get(&a.key).copied().unwrap_or_else(|| a.bps());
+            let vb = frozen.get(&b.key).copied().unwrap_or_else(|| b.bps());
+            vb.total_cmp(&va)
+        }),
     }
 }
 
@@ -2089,9 +2164,9 @@ mod tests {
                 },
             ],
             error: None,
-                        blocked_pkts: 0,
+            blocked_pkts: 0,
             blocked_bytes: 0,
-high_risk_guard: true,
+            high_risk_guard: true,
             rule_count: 0,
             notice: None,
         }
@@ -2281,17 +2356,115 @@ high_risk_guard: true,
         };
 
         let mut by_name = vec![&a, &b];
-        sort_apps(&mut by_name, SortBy::Name);
+        sort_apps(&mut by_name, SortBy::Name, &HashMap::new());
         assert_eq!(by_name[0].name, "Apache", "按名字排应大小写不敏感地升序");
 
         let mut by_rate = vec![&a, &b];
-        sort_apps(&mut by_rate, SortBy::Rate);
+        sort_apps(&mut by_rate, SortBy::Rate, &HashMap::new());
         assert_eq!(by_rate[0].name, "curl", "按带宽排应降序");
 
         // Flow 不动采集端给的顺序
         let mut by_flow = vec![&a, &b];
-        sort_apps(&mut by_flow, SortBy::Flow);
+        sort_apps(&mut by_flow, SortBy::Flow, &HashMap::new());
         assert_eq!(by_flow[0].name, "curl");
+    }
+
+    /// 列宽按「字宽」算：中文按字号宽（约 2 倍拉丁宽），截断用 ASCII `..`。
+    /// 回归：旧实现按 size×0.62 数*字符*，154px 的列会放过 20 个中文字
+    /// （实际画出来 240px），直接压到「厂商」列上。
+    #[test]
+    fn text_fits_the_column_for_cjk_and_ascii() {
+        let w = C_NAME - 14.0; // 应用名列可用宽 154px
+        let size = 12.0;
+        let width = |s: &str| s.chars().map(|c| char_w(c, size)).sum::<f32>();
+
+        assert_eq!(fit_text("curl", w, size), "curl", "放得下就原样返回");
+
+        // 长中文名必须被截到列内，且以 ASCII 收尾
+        let shown = fit_text("微信开发者工具后台常驻进程", w, size);
+        assert!(width(&shown) <= w, "{shown:?} 占 {}px，列只有 {w}px", width(&shown));
+        assert!(shown.ends_with(".."), "必须用 ASCII 的 .. 收尾：{shown:?}");
+        assert!(!shown.is_ascii(), "不该把中文整段吞掉：{shown:?}");
+        assert!(shown.starts_with("微信"), "开头要留得下：{shown:?}");
+
+        // 纯 ASCII 长串同样受约束
+        let shown = fit_text("very-long-binary-name-for-a-daemon", w, size);
+        assert!(width(&shown) <= w && shown.ends_with(".."), "{shown:?}");
+
+        // 中英混排
+        let shown = fit_text("腾讯会议 wemeetapp 后台常驻", w, size);
+        assert!(width(&shown) <= w, "{shown:?} 占 {}px", width(&shown));
+    }
+
+    /// 带宽排序必须用点表头那一刻的值：数字照样实时变，行序不能变。
+    /// 回归：旧实现按实时 bps 排，每秒重排，点击会落到已经移位的行上。
+    #[test]
+    fn rate_sort_order_is_frozen_at_click_time() {
+        let mk = |key: &str, down: f64| AppNet {
+            key: key.into(),
+            name: key.into(),
+            down_bps: down,
+            ..Default::default()
+        };
+        // 点表头那一刻：a 最快，被冻下来
+        let mut frozen = HashMap::new();
+        frozen.insert("a".to_string(), 900.0);
+        frozen.insert("b".to_string(), 10.0);
+
+        // 下一帧速率反过来了
+        let a = mk("a", 5.0);
+        let b = mk("b", 9000.0);
+
+        let mut list = vec![&a, &b];
+        sort_apps(&mut list, SortBy::Rate, &frozen);
+        assert_eq!(list[0].key, "a", "冻结后行序不该跟着实时速率翻转");
+
+        // 没有冻结表（还没点过表头）时才按实时值排
+        let mut live = vec![&a, &b];
+        sort_apps(&mut live, SortBy::Rate, &HashMap::new());
+        assert_eq!(live[0].key, "b");
+    }
+
+    /// 键盘 ↓ 走表格实际显示的顺序，不是采集端给的顺序。
+    /// 回归：改名序后 zebra 是最后一行，↓ 却按采集端顺序跳到了 alpha。
+    #[test]
+    fn keyboard_navigation_follows_visible_order() {
+        let mk = |key: &str, name: &str| AppNet {
+            key: key.into(),
+            name: name.into(),
+            vendor: "x".into(),
+            user: "skynet".into(),
+            mine: true,
+            conns: 1,
+            ..Default::default()
+        };
+        // 采集端顺序（Flow）：zebra, alpha, mike
+        let snap = Snapshot {
+            ts: 1,
+            privileged: false,
+            apps: vec![mk("k1", "zebra"), mk("k2", "alpha"), mk("k3", "mike")],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(snap);
+        s.sort_by = SortBy::Name; // 视觉顺序：alpha(k2), mike(k3), zebra(k1)
+        s.selected = Some("k1".into());
+        s.user_picked = true;
+        frame(&ctx, &mut s, vec![]);
+
+        let ev = egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(&ctx, &mut s, vec![ev]);
+        assert_eq!(
+            s.selected.as_deref(),
+            Some("k1"),
+            "zebra 已是可见的最后一行，↓ 不该跳到采集端的下一行"
+        );
     }
 
     /// 回归：选中的行被搜索筛掉后按回车，不能去拦那个看不见的应用。
