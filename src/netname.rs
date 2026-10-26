@@ -23,6 +23,15 @@ const TTL: Duration = Duration::from_secs(300);
 /// 最多记多少个 IP。超了先清过期的，还超就整体降级（宁可丢历史，不占内存）。
 const MAX_ENTRIES: usize = 4096;
 
+/// 这个 IP 上的名字值不值得记。
+///
+/// loopback 一律不记：本机 127.0.0.1 后面同时跑着几十个服务（zulip 9800、memcached 11211、
+/// postgres 5432、uwsgi …），某个域名的 A 记录指向 127.0.0.1 只能说明「这个服务在本机」，
+/// 不能说明「这条连接就是它」。实测：club.skynet.club 被挂到了 memcached 的连接上。
+fn worth_keeping(ip: &IpAddr) -> bool {
+    !ip.is_loopback()
+}
+
 struct Entry {
     name: String,
     at: Instant,
@@ -47,7 +56,7 @@ impl NameCache {
 
     /// DNS 答案。不覆盖已有的 SNI 名字：同一个 IP 上 SNI 更准。
     pub fn insert_dns(&mut self, ip: IpAddr, name: String) {
-        if name.is_empty() {
+        if name.is_empty() || !worth_keeping(&ip) {
             return;
         }
         if let Some(old) = self.map.get(&ip) {
@@ -68,7 +77,7 @@ impl NameCache {
 
     /// SNI。总是覆盖——它就是这个 IP 上正在被访问的那个站点。
     pub fn insert_sni(&mut self, ip: IpAddr, name: String) {
-        if name.is_empty() {
+        if name.is_empty() || !worth_keeping(&ip) {
             return;
         }
         self.map.insert(
@@ -574,6 +583,27 @@ mod tests {
         c.insert_dns(ip2, "a.example.com".into());
         c.insert_sni(ip2, "b.example.com".into());
         assert_eq!(c.get(&ip2), Some("b.example.com"));
+    }
+
+    /// loopback 不做域名归因。实测：club.skynet.club 解析到 127.0.0.1，
+    /// 结果 127.0.0.1 上的每一条连接（memcached 11211、uwsgi 端口）都被标成它。
+    #[test]
+    fn loopback_is_never_named() {
+        let mut c = NameCache::default();
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        c.insert_dns(lo, "club.skynet.club".into());
+        c.insert_sni(lo, "local.example.com".into());
+        assert_eq!(c.get(&lo), None, "回环上的连接只显示 IP:端口");
+        assert!(c.is_empty());
+
+        let lo6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        c.insert_dns(lo6, "v6.local".into());
+        assert_eq!(c.get(&lo6), None);
+
+        // 局域网与公网照常记：内网服务用域名访问时，这个名字是有信息的
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        c.insert_dns(lan, "nas.local".into());
+        assert_eq!(c.get(&lan), Some("nas.local"));
     }
 
     #[test]
