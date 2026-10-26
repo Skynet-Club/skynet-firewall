@@ -1641,6 +1641,11 @@ fn hide_to_tray(ctx: &egui::Context) {
 
 impl eframe::App for Sentinel {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // 回收已退出的采集器。被 SIGTERM 杀掉的 helper 只是「死了」，还得父进程 wait
+        // 一次才会消失；不然每次重启都在进程表里留一个 defunct，`pgrep` 也会数错。
+        if let Some(h) = self.helper.as_mut() {
+            let _ = h.child.try_wait();
+        }
         self.handle_tray(ui.ctx());
 
         // 关窗口分两种：

@@ -91,14 +91,42 @@ fn main() {
             }
         };
         let mut g = fwcore::guard::Guard::new();
+        let mut led = fwcore::ledger::Ledger::new(fwcore::ledger::DIR);
+        let detail = format!("{}·{}", level.label(), level.desc());
+        let target = lv.clone();
         match g.set_level(level) {
-            Ok(()) => println!("安全级别已设为「{}」·{}", level.label(), level.desc()),
+            Ok(()) => {
+                println!("安全级别已设为「{}」·{}", level.label(), level.desc());
+                let _ = led.append(&fwcore::ledger::Record::Action {
+                    ts: now_unix(),
+                    actor: "cli".to_string(),
+                    what: "level".to_string(),
+                    target,
+                    detail,
+                    ok: true,
+                });
+            }
             Err(e) => {
+                let _ = led.append(&fwcore::ledger::Record::Action {
+                    ts: now_unix(),
+                    actor: "cli".to_string(),
+                    what: "level".to_string(),
+                    target,
+                    detail,
+                    ok: false,
+                });
                 eprintln!("设置失败：{e}");
                 std::process::exit(1);
             }
         }
         return;
+    }
+
+    // 单实例：两个采集器同时活着会各记一份账（数字翻倍）、还会互相拆 cgroup 与 nft 表。
+    // 界面上「点了拦截」只该有一个执行者。
+    if let Err(e) = claim_helper_slot() {
+        eprintln!("{e}");
+        std::process::exit(1);
     }
 
     let mut be = backend();
@@ -191,21 +219,40 @@ fn main() {
     // 首帧把残留清理的结果带给界面，别让用户以为规则凭空消失了
     // 残留清理的提示优先，其次才是高危防护没生效的提示
     let mut notice: Option<String> = stale_notice.or(guard_notice);
+    // 账本（root 拥有，界面只读）。写不进去不该影响采集，所以全程忽略错误。
+    let run_id = now_unix();
+    let mut ledger = fwcore::ledger::Ledger::new(fwcore::ledger::DIR);
+    let _ = ledger.prune(now_unix(), 14);
+    let mut bucket = fwcore::ledger::FlowBucket::new(run_id);
+    let mut prev_totals: std::collections::HashMap<String, (u64, u64)> =
+        std::collections::HashMap::new();
     loop {
         // 先处理命令，再采样，保证「点了阻断」下一帧就生效。
         loop {
-            match rx.try_recv() {
-                Ok(Cmd::Block { key }) => {
+            let cmd = match rx.try_recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            };
+            // 每个动作都要进账本：谁、对谁、做什么、成没成。
+            // 界面上「已阻断」一闪而过，账本里得留得住。
+            let (what, target, detail, ok, msg) = match cmd {
+                Cmd::Block { key } => {
                     let snap = be.snapshot(my_uid);
                     let found = snap.apps.iter().find(|a| a.key == key);
                     let pids = found.map(|a| a.pids.clone()).unwrap_or_default();
                     let conns = found.map(|a| a.conn_list.clone()).unwrap_or_default();
                     match be.block(&key, &pids, &conns) {
-                        Ok(()) => notice = Some(format!("已阻断（{} 个进程）", pids.len())),
-                        Err(e) => notice = Some(format!("阻断失败：{e}")),
+                        Ok(()) => (
+                            "block",
+                            key.clone(),
+                            format!("{} 个进程，{} 条连接", pids.len(), conns.len()),
+                            true,
+                            format!("已阻断（{} 个进程）", pids.len()),
+                        ),
+                        Err(e) => ("block", key.clone(), e.to_string(), false, format!("阻断失败：{e}")),
                     }
                 }
-                Ok(Cmd::Kill { key, exe }) => {
+                Cmd::Kill { key, exe } => {
                     let snap = be.snapshot(my_uid);
                     let pids = snap
                         .apps
@@ -213,41 +260,73 @@ fn main() {
                         .find(|a| a.key == key)
                         .map(|a| a.pids.clone())
                         .unwrap_or_default();
-                    notice = Some(match kill_pids(&pids, &exe) {
-                        Ok((0, 0)) => "没有可关闭的进程（可能已退出）".to_string(),
-                        Ok((n, skipped)) if skipped > 0 => {
-                            format!("已关闭 {n} 个进程（{skipped} 个 pid 已易主，跳过）")
-                        }
-                        Ok((n, _)) => format!("已向 {n} 个进程发送关闭信号"),
-                        Err(e) => format!("关闭进程失败：{e}"),
-                    });
+                    let (msg, ok) = match kill_pids(&pids, &exe) {
+                        Ok((0, 0)) => ("没有可关闭的进程（可能已退出）".to_string(), false),
+                        Ok((n, skipped)) if skipped > 0 => (
+                            format!("已关闭 {n} 个进程（{skipped} 个 pid 已易主，跳过）"),
+                            true,
+                        ),
+                        Ok((n, _)) => (format!("已向 {n} 个进程发送关闭信号"), true),
+                        Err(e) => (format!("关闭进程失败：{e}"), false),
+                    };
+                    ("kill", key.clone(), exe, ok, msg)
                 }
-                Ok(Cmd::Unblock { key }) => {
-                    notice = Some(match be.unblock(&key) {
-                        Ok(()) => "已解除阻断".to_string(),
-                        Err(e) => format!("解除失败：{e}"),
-                    });
+                Cmd::Unblock { key } => match be.unblock(&key) {
+                    Ok(()) => ("unblock", key.clone(), String::new(), true, "已解除阻断".to_string()),
+                    Err(e) => ("unblock", key.clone(), e.to_string(), false, format!("解除失败：{e}")),
+                },
+                Cmd::SetLevel { level } => {
+                    let detail = format!("{}·{}", level.label(), level.desc());
+                    match be.set_security_level(level) {
+                        Ok(()) => (
+                            "level",
+                            format!("{level:?}").to_lowercase(),
+                            detail,
+                            true,
+                            format!("安全级别已切到「{}」·{}", level.label(), level.desc()),
+                        ),
+                        Err(e) => (
+                            "level",
+                            format!("{level:?}").to_lowercase(),
+                            detail,
+                            false,
+                            format!("切换安全级别失败：{e}"),
+                        ),
+                    }
                 }
-                Ok(Cmd::SetLevel { level }) => {
-                    notice = Some(match be.set_security_level(level) {
-                        Ok(()) => format!("安全级别已切到「{}」·{}", level.label(), level.desc()),
-                        Err(e) => format!("切换安全级别失败：{e}"),
-                    });
-                }
-                Ok(Cmd::Release) => {
-                    notice = Some(match be.release() {
-                        Ok(()) => "已全部放行".to_string(),
-                        Err(e) => format!("全部放行失败：{e}"),
-                    });
-                }
-                Ok(Cmd::Quit) => break,
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-            }
+                Cmd::Release => match be.release() {
+                    Ok(()) => ("release", String::new(), String::new(), true, "已全部放行".to_string()),
+                    Err(e) => (
+                        "release",
+                        String::new(),
+                        e.to_string(),
+                        false,
+                        format!("全部放行失败：{e}"),
+                    ),
+                },
+                Cmd::Quit => break,
+            };
+            notice = Some(msg);
+            let _ = ledger.append(&fwcore::ledger::Record::Action {
+                ts: now_unix(),
+                actor: "ui".to_string(),
+                what: what.to_string(),
+                target,
+                detail,
+                ok,
+            });
         }
 
         let mut snap = be.snapshot(my_uid);
         snap.ts = now_unix();
+        // 账本：本帧相对上一帧的增量喂进分钟桶（同一分钟只累加，换分钟才落盘）。
+        // 首帧只立基线——不然每次重启都把活连接的历史累计记成「这一分钟」的量。
+        let deltas = fwcore::ledger::flow_deltas(&mut prev_totals, &snap.apps);
+        if let Some(recs) = bucket.push(snap.ts, &deltas) {
+            for r in recs {
+                let _ = ledger.append(&r);
+            }
+        }
         // 命令的结果优先；没有命令结果时保留采集端自己的提示
         //（比如域名识别没起来），否则那条提示会被这里覆盖成空。
         if let Some(n) = notice.take() {
@@ -262,7 +341,36 @@ fn main() {
         std::thread::sleep(Duration::from_millis(1000));
     }
 
+    // 退出前把桶里没落盘的那一分钟冲出去，别丢最后几十秒的账。
+    for r in bucket.drain() {
+        let _ = ledger.append(&r);
+    }
     // 无论是正常退出还是被关掉，都不留规则在系统里。
     let _ = be.release();
     fwcore::guard::Guard::release_pid_file();
+    let _ = std::fs::remove_file(HELPER_LOCK);
+}
+
+/// 采集器的单实例锁：/run 下记 pid，起新的就把旧的请走。
+///
+/// 为什么不让两个共存：它们各自维护流量基线、各写一份账本 → 数字翻倍；
+/// 还会各自往 cgroup 里迁进程、各自摘 nft 表，互相打架。
+const HELPER_LOCK: &str = "/run/skynet-firewall-helper.pid";
+
+fn claim_helper_slot() -> Result<(), String> {
+    if let Ok(text) = std::fs::read_to_string(HELPER_LOCK) {
+        if let Ok(old) = text.trim().parse::<i32>() {
+            if old > 0 && old != std::process::id() as i32 {
+                // 还活着就请它退出（SIGTERM）。它是采集器，不处理 SIGTERM 也只会直接死，
+                // 少记最后一分钟比让两个采集器同时写账好。
+                let alive = unsafe { libc::kill(old, 0) } == 0;
+                if alive {
+                    unsafe { libc::kill(old, libc::SIGTERM) };
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                }
+            }
+        }
+    }
+    std::fs::write(HELPER_LOCK, std::process::id().to_string())
+        .map_err(|e| format!("无法写采集器锁 {HELPER_LOCK}：{e}"))
 }
