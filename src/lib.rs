@@ -6,6 +6,7 @@
 //! 平台分工写在 `platform` 里：Linux 已实现，Windows / macOS 只留接口与落点说明。
 
 pub mod app;
+pub mod appicon;
 pub mod guard;
 pub mod model;
 pub mod netname;

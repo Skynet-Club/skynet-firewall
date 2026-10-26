@@ -1,5 +1,21 @@
 # 更新日志
 
+## 1.0.47
+
+列表与详情卡的应用名左侧，加上应用自己的图标。
+
+- 来源：`.desktop` 的 `Icon=` → 主题目录里的 **PNG**（这台机器 hicolor 里 PNG 335 个、SVG 144 个；
+  为渲染 SVG 引 resvg 会把二进制从 29MB 抬到 35MB+，而 PNG 已经覆盖所有有桌面入口的应用）
+- **三级匹配**：精确（exe 名 == `Exec`/`TryExec` 的 basename，或 `StartupWMClass`）→
+  近似（两边互相包含且 ≥5 字符，专为 `chrome` ↔ `google-chrome-stable` 这种）→
+  本地（exe 同目录/上一级目录的 `icon*.png`，/opt 自解压装的那种）
+- **认不出就不画**：固定 18px 槽位，有没有图标名字都从同一条竖线开始；不编占位图标
+  （redis / nginx / postgres / systemd-* 这类服务本来就没有桌面图标，编一个等于替用户猜）
+- 纹理按路径缓存，不每帧读盘；解码失败（坏 PNG、调色板异常）当没有处理
+- 实测（本机 28 个联网应用）：4 个有图标 —— chrome / feishu / wechat / artcraft-launch
+- 测试 63 → 70：desktop 解析（Action 段的 Icon 不能覆盖主图标、`%U` 不算路径）、
+  三级匹配、未知 exe 不误配（`py` 不会配到 `python`）、同一 exe 两次结论一致
+
 ## 1.0.46
 
 「高危防护 开 / 关」那个二态按钮，换成底栏右侧的三档安全级别滑块。
