@@ -61,6 +61,21 @@ cgroup 路径并落盘、helper 一死就摘表。手工收拾残局：
 
     sudo fwhelper --release
 
+## 安全级别（底栏右侧的三档滑块）
+
+| 档 | 入站新连接挡什么 |
+|---|---|
+| 低 | 什么都不挡，只观测 |
+| 中（默认） | `23, 135, 139, 445, 512, 513, 3389, 4899, 5900, 5901, 5938` —— 远程控制 + 老明文协议 |
+| 高 | 中级 + `3306, 5432, 6379, 11211, 27017, 9200, 2375, 5985, 5986, 10000` —— 库与管理面板 |
+
+两档都只挡**新建**连接（已建立的不受影响），都带 `iifname != "lo"`：本机 zulip → redis(6379) /
+postgres(5432) 走的就是 input 链，不排除回环的话「高」会把自己的服务切断。
+刻意**不含 22（SSH）**：这台机器靠它管理，误拦一次就得走到机器跟前。
+
+动滑块时底栏左侧会说一句这一档挡什么；级别存在 `rules.json` 的 `security_level` 里，
+换档立刻重建 nft 表，不做增量。
+
 ## 已知限制
 
 - **UDP 没有速率**。内核不给 UDP socket 记累计字节，只显示连接、速率记 0。
@@ -108,12 +123,14 @@ macOS 观测靠 `libproc`/`pcblist`，拦截只能走 Network Extension（要签
     fwhelper --once            # 打一份快照就退出
     fwhelper --dump-raw        # 打印 ss 解析结果，跟 ss 原文对账
     fwhelper --release         # 摘表 + 把进程搬回原 cgroup
+    fwhelper --set-level high  # 直接把安全级别落到 nft 上（low / medium / high）
 
 QA 旋钮（截图核对用，不设就是正常行为）：
 
     FWMON_ELEVATE=1 fwmon      # 启动就直接 pkexec 起 root 采集器
     FWMON_SELECT=curl fwmon    # 启动就选中名为 curl 的应用
     FWMON_QA_BLINK=1 fwmon     # 把方向灯钉在「正在亮」的亮度上（闪是动态的，静态截图核不了）
+    FWMON_QA_LEVEL=high fwmon  # 把底栏滑块钉在某一档并显示说明（只改显示，不动内核规则）
     env -u WAYLAND_DISPLAY fwmon   # 强制 X11 窗口（Wayland 下截图工具看不到原生窗口）
 
 ## 数据准不准

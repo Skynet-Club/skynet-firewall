@@ -593,6 +593,7 @@ impl Sampler {
             privileged,
             apps,
             error,
+            security_level: Default::default(),
             blocked_pkts: 0,
             blocked_bytes: 0,
             high_risk_guard: false,

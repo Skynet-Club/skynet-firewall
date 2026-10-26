@@ -11,7 +11,7 @@
 //! 结论先说：**Linux 能做成按进程的开关，Windows 能做，macOS 要签名和系统扩展授权，
 //! 不是纯代码问题**。所以界面与拦截之间必须隔这一层，别把 Linux 的做法写进界面。
 
-use crate::model::{Conn, Snapshot};
+use crate::model::{Conn, SecurityLevel, Snapshot};
 
 pub trait Backend {
     fn snapshot(&mut self, my_uid: u32) -> Snapshot;
@@ -19,8 +19,8 @@ pub trait Backend {
     fn block(&mut self, key: &str, pids: &[i32], conns: &[Conn]) -> Result<(), String>;
     fn unblock(&mut self, key: &str) -> Result<(), String>;
     fn release(&mut self) -> Result<(), String>;
-    fn set_high_risk_guard(&mut self, on: bool) -> Result<(), String>;
-    fn high_risk_guard(&self) -> bool;
+    fn set_security_level(&mut self, level: SecurityLevel) -> Result<(), String>;
+    fn security_level(&self) -> SecurityLevel;
     /// 内核记的拦截计数（包数, 字节数）
     fn counters(&self) -> (u64, u64);
 }
@@ -29,7 +29,7 @@ pub trait Backend {
 pub mod linux {
     use super::Backend;
     use crate::guard::Guard;
-    use crate::model::{Conn, Snapshot};
+    use crate::model::{Conn, SecurityLevel, Snapshot};
     use crate::sample::Sampler;
 
     pub struct LinuxBackend {
@@ -125,7 +125,9 @@ pub mod linux {
             }
 
             snap.rule_count = self.guard.rule_count();
-            snap.high_risk_guard = self.guard.high_risk_guard();
+            snap.security_level = self.guard.level();
+            // 旧字段仍给一版：低 = 关，其余 = 开
+            snap.high_risk_guard = self.guard.level() != SecurityLevel::Low;
             let (pkts, bytes) = self.guard.read_counters();
             snap.blocked_pkts = pkts;
             snap.blocked_bytes = bytes;
@@ -159,12 +161,12 @@ pub mod linux {
             self.guard.release()
         }
 
-        fn set_high_risk_guard(&mut self, on: bool) -> Result<(), String> {
-            self.guard.set_high_risk_guard(on)
+        fn set_security_level(&mut self, level: SecurityLevel) -> Result<(), String> {
+            self.guard.set_level(level)
         }
 
-        fn high_risk_guard(&self) -> bool {
-            self.guard.high_risk_guard()
+        fn security_level(&self) -> SecurityLevel {
+            self.guard.level()
         }
 
         fn counters(&self) -> (u64, u64) {
@@ -177,7 +179,7 @@ pub mod linux {
 pub mod unsupported {
     //! 别的平台先占位：界面能起来，但采集为空并明确说明，不假装有数据。
     use super::Backend;
-    use crate::model::{Conn, Snapshot};
+    use crate::model::{Conn, SecurityLevel, Snapshot};
 
     pub struct UnsupportedBackend;
 
@@ -203,11 +205,11 @@ pub mod unsupported {
         fn release(&mut self) -> Result<(), String> {
             Ok(())
         }
-        fn set_high_risk_guard(&mut self, _on: bool) -> Result<(), String> {
+        fn set_security_level(&mut self, _level: SecurityLevel) -> Result<(), String> {
             Err("当前平台还没实现拦截后端".into())
         }
-        fn high_risk_guard(&self) -> bool {
-            false
+        fn security_level(&self) -> SecurityLevel {
+            SecurityLevel::Low
         }
         fn counters(&self) -> (u64, u64) {
             (0, 0)

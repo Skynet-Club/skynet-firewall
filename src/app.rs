@@ -3,7 +3,7 @@
 //! 排版纪律（跟机库一致）：所有列定宽、数字右对齐、等宽字体。数值从 9 B/s 涨到
 //! 900 MB/s 时列不能动——否则整张表每秒都在抖，看着累还容易点错。
 
-use crate::model::{AppNet, Cmd, Conn, Snapshot, human_bytes, human_rate};
+use crate::model::{AppNet, Cmd, Conn, SecurityLevel, Snapshot, human_bytes, human_rate};
 use crate::theme;
 use egui::{
     Align, Align2, Button, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
@@ -147,6 +147,14 @@ pub struct Sentinel {
     /// QA：把灯钉在某个亮度上（FWMON_QA_BLINK=0.3~1），静态截图才能核对灯长什么样。
     /// 0 = 正常行为，按真实数据闪。
     blink_fixed: f32,
+    /// 底栏安全级别滑块显示的值：拖动时先改这里，等服务端回显再对齐。
+    level_view: SecurityLevel,
+    /// 刚下发、还没回显的级别。
+    level_pending: Option<SecurityLevel>,
+    /// 最近一次动滑块的时刻——3 秒内底栏左侧显示这一档的说明。
+    level_hint_at: Option<std::time::Instant>,
+    /// QA：钉住档位时让那句说明一直显示，静态截图才截得到。
+    qa_hold_hint: bool,
 }
 
 /// 用户点关闭时该怎么处理
@@ -257,6 +265,14 @@ impl Sentinel {
         let want_elevate =
             policy_ready && std::env::var("FWMON_NO_ELEVATE").ok().as_deref() != Some("1");
         let pinned = std::env::var("FWMON_SELECT").ok().filter(|s| !s.is_empty());
+        // QA：FWMON_QA_LEVEL=low|medium|high 把底栏滑块钉在某一档并显示它的说明。
+        // 静态截图才核得了（拖动是活的）。只改显示，不动内核规则。
+        let qa_level = match std::env::var("FWMON_QA_LEVEL").ok().as_deref() {
+            Some("low") => Some(SecurityLevel::Low),
+            Some("high") => Some(SecurityLevel::High),
+            Some("medium") => Some(SecurityLevel::Medium),
+            _ => None,
+        };
         let (helper, status) = match Helper::spawn(want_elevate, uid) {
             Ok(h) => (
                 Some(h),
@@ -317,6 +333,12 @@ impl Sentinel {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|v| (0.0..=1.0).contains(v) && *v > 0.0)
                 .unwrap_or(0.0),
+            // 旋钮钉住显示：pump 里会用服务端的级别覆盖 level_view，
+            // 只有 level_pending 非空才不覆盖。旋钮不发命令，内核不受影响。
+            level_view: qa_level.unwrap_or_default(),
+            level_pending: qa_level,
+            level_hint_at: qa_level.map(|_| std::time::Instant::now()),
+            qa_hold_hint: qa_level.is_some(),
         }
     }
 
@@ -356,6 +378,10 @@ impl Sentinel {
             down_blink: None,
             // 测试里不读环境变量：同一份代码要跑出同样的行为
             blink_fixed: 0.0,
+            level_view: SecurityLevel::default(),
+            level_pending: None,
+            level_hint_at: None,
+            qa_hold_hint: false,
         }
     }
 
@@ -493,6 +519,15 @@ impl Sentinel {
             self.update_blink();
         }
 
+        // 安全级别：服务端回显了就对回来；还没回显时先信本地（拖动要即时反馈）
+        if let Some(p) = self.level_pending {
+            if self.snap.security_level == p {
+                self.level_pending = None;
+                self.level_view = self.snap.security_level;
+            }
+        } else {
+            self.level_view = self.snap.security_level;
+        }
         self.sync_selection();
         if let Some(sel) = self.selected.clone() {
             if !self.snap.apps.iter().any(|a| a.key == sel) && !self.waves.contains_key(&sel) {
@@ -903,32 +938,6 @@ impl Sentinel {
                             .on_hover_text(format!("本机正在监听：\n{detail}"));
                             ui.add_space(8.0);
                         }
-                        // 开关状态要如实：没 root 权限时规则根本写不进 nft，
-                        // 这时候显示「开」就是骗人
-                        let guard_on = self.snap.high_risk_guard;
-                        let (glabel, gcolor) = if !guard_on {
-                            ("高危防护 关", theme::FAINT)
-                        } else if self.snap.privileged {
-                            ("高危防护 开", theme::OK)
-                        } else {
-                            ("高危防护 需授权", theme::WARN)
-                        };
-                        if ui
-                            .add(
-                                Button::new(RichText::new(glabel).size(10.5).color(gcolor))
-                                    .fill(theme::FIELD)
-                                    .min_size(vec2(96.0, 20.0)),
-                            )
-                            .on_hover_text(
-                                "开启时在入站方向挡掉 3389/5900/5938/23/445 等端口的\n\
-                                 新建连接（已建立的连接不受影响）。按端口挡，不分进程。",
-                            )
-                            .clicked()
-                        {
-                            self.send(Cmd::SetGuard { on: !guard_on });
-                        }
-                        ui.add_space(8.0);
-
                         // 统计用「规则数」而不是「当前生效数」：
                         // 应用没开着时规则还在，数字不该跟着跳。
                         if self.snap.rule_count > 0 {
@@ -1005,8 +1014,19 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // 刚动过安全级别：先把这一档是什么意思说一句（3 秒）。
+                    // 三档各挡什么，用户记不住；把它写在滑块旁边又放不下。
+                    let hint = self
+                        .level_hint_at
+                        .filter(|t| self.qa_hold_hint || t.elapsed() < Duration::from_secs(3))
+                        .map(|_| self.level_view.desc());
                     // 一律截断：长错误消息曾经把底栏右边那组控件挤掉过
-                    if let Some((msg, color)) = &self.notice {
+                    if let Some(msg) = hint {
+                        ui.add(
+                            egui::Label::new(RichText::new(msg).size(11.0).color(theme::DIM))
+                                .truncate(),
+                        );
+                    } else if let Some((msg, color)) = &self.notice {
                         ui.add(
                             egui::Label::new(RichText::new(msg).size(11.0).color(*color))
                                 .truncate(),
@@ -1027,6 +1047,27 @@ impl Sentinel {
                             )
                             .truncate(),
                         );
+                    }
+
+                    // 右侧：安全级别。用局部变量收结果，避免在闭包里和 self 抢借用。
+                    let cur = self.level_view;
+                    let mut picked: Option<SecurityLevel> = None;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // item_spacing 会在右缘留出同样宽的空隙（踩过），清零后手动加间距
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if let Some(lv) = level_switch(ui, cur) {
+                            picked = Some(lv);
+                        }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("安全级别").size(10.5).color(theme::FAINT));
+                    });
+                    if let Some(lv) = picked {
+                        if lv != cur {
+                            self.level_view = lv;
+                            self.level_pending = Some(lv);
+                            self.level_hint_at = Some(std::time::Instant::now());
+                            self.send(Cmd::SetLevel { level: lv });
+                        }
                     }
                 });
             });
@@ -2184,6 +2225,46 @@ fn visible_apps<'a>(
     list
 }
 
+/// 三档安全级别滑块（低 / 中 / 高）。点击或拖动都会换档。
+///
+/// 返回「指针此刻落在的档」，调用方只在**跨档**时下发命令——拖动经过三档最多发两次，
+/// 不会每帧重建 nft 表。
+fn level_switch(ui: &mut Ui, cur: SecurityLevel) -> Option<SecurityLevel> {
+    const SEG: f32 = 30.0;
+    const H: f32 = 16.0;
+    let levels = [SecurityLevel::Low, SecurityLevel::Medium, SecurityLevel::High];
+    let (rect, resp) = ui.allocate_exact_size(vec2(SEG * 3.0, H), Sense::click_and_drag());
+    let p = ui.painter();
+    // 轨道
+    p.rect_filled(rect, CornerRadius::same(8), theme::FIELD);
+    // 当前档的底块（先画块、再画字，字才压在块上）
+    let idx = levels.iter().position(|l| *l == cur).unwrap_or(1);
+    let sel = Rect::from_min_size(
+        pos2(rect.left() + SEG * idx as f32 + 1.0, rect.top() + 1.0),
+        vec2(SEG - 2.0, H - 2.0),
+    );
+    p.rect_filled(sel, CornerRadius::same(7), theme::ROW_SEL);
+    for (i, lv) in levels.iter().enumerate() {
+        p.text(
+            pos2(rect.left() + SEG * (i as f32 + 0.5), rect.center().y),
+            Align2::CENTER_CENTER,
+            lv.label(),
+            FontId::proportional(10.5),
+            if *lv == cur { theme::TEXT } else { theme::FAINT },
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let resp = resp.on_hover_text(cur.desc());
+    if !(resp.clicked() || resp.dragged()) {
+        return None;
+    }
+    let x = resp.interact_pointer_pos()?.x;
+    let i = (((x - rect.left()) / SEG).floor() as i32).clamp(0, 2) as usize;
+    Some(levels[i])
+}
+
 /// 按当前排序方式整理可见行。
 /// Flow 不动——采集端已经按累计流量排好，那是稳定的默认顺序。
 fn sort_apps(list: &mut [&AppNet], by: SortBy, frozen: &HashMap<String, f64>) {
@@ -2446,6 +2527,7 @@ mod tests {
                 },
             ],
             error: None,
+            security_level: SecurityLevel::Medium,
             blocked_pkts: 0,
             blocked_bytes: 0,
             high_risk_guard: true,

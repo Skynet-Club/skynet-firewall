@@ -1,5 +1,26 @@
 # 更新日志
 
+## 1.0.46
+
+「高危防护 开 / 关」那个二态按钮，换成底栏右侧的三档安全级别滑块。
+
+- **低**：只观测，不自动挡任何东西
+- **中**（默认）：RDP / VNC / Telnet / SMB 等 11 个端口的入站新连接
+- **高**：中级 + MySQL / Postgres / Redis / Memcached / Mongo / ES / Docker / WinRM / Webmin 共 10 个
+  库与管理端口
+- 动滑块时底栏左侧把这一档挡什么说一句（3 秒）。三档各挡什么没人记得住，写在滑块旁边又放不下
+- **两档都加 `iifname != "lo"`**：zulip → redis(6379) / postgres(5432) 走的就是 input 链，
+  不排除回环的话「高」会把自己的服务切断
+- 持久化从 `high_risk_guard`(bool) 换成 `security_level`("low"/"medium"/"high")，
+  旧文件仍读得懂（true → 中，false → 低）
+- 新增运维入口 `fwhelper --set-level low|medium|high`（也用于验证）
+- 新增 QA 旋钮 `FWMON_QA_LEVEL`：只改显示、不动内核，静态截图核滑块要靠它
+- 测试 60 → 63：三档端口集合（低⊂中⊂高、22 永不挡）、入站规则排除回环、
+  级别往返与旧布尔兼容、序列化大小写
+
+实测（root 采集器，真实 nft）：高 → 21 个端口含 3306/6379/11211 且带 `iifname != "lo"`；
+低 → 表被删；中 → 11 个端口；`rules.json` 写回 `{"security_level":"medium"}`。
+
 ## 1.0.45
 
 详情卡那两个横贯半栏的大按钮，换成「图标 + 文字」的动作按钮。

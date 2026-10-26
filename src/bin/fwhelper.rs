@@ -78,6 +78,29 @@ fn main() {
         })
         .unwrap_or_else(fwcore::platform::current_uid);
 
+    // 运维入口：直接把级别落到 nft 上（也用于验证「高级」到底挡了哪些端口）。
+    //    fwhelper --set-level low|medium|high
+    if let Some(lv) = arg("--set-level") {
+        let level = match lv.as_str() {
+            "low" => fwcore::model::SecurityLevel::Low,
+            "medium" => fwcore::model::SecurityLevel::Medium,
+            "high" => fwcore::model::SecurityLevel::High,
+            other => {
+                eprintln!("不认识的级别：{other}（low / medium / high）");
+                std::process::exit(1);
+            }
+        };
+        let mut g = fwcore::guard::Guard::new();
+        match g.set_level(level) {
+            Ok(()) => println!("安全级别已设为「{}」·{}", level.label(), level.desc()),
+            Err(e) => {
+                eprintln!("设置失败：{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let mut be = backend();
 
     if args.iter().any(|a| a == "--dump-counters") {
@@ -101,15 +124,16 @@ fn main() {
         eprintln!("{msg}");
     }
 
-    // 高危端口防护默认就是开的，这里把它真正落到 nft 上。
-    // 没权限时会失败——不能让界面显示「开」而实际什么都没做。
-    let guard_notice = if be.high_risk_guard() {
-        match be.set_high_risk_guard(true) {
-            Ok(()) => None,
-            Err(e) => Some(format!("高危端口防护未生效：{e}")),
-        }
-    } else {
+    // 安全级别（默认「中」）在启动时真正落到 nft 上。
+    // 没权限时会失败——不能让界面显示某个级别而实际什么都没做。
+    let level = be.security_level();
+    let guard_notice = if level == fwcore::model::SecurityLevel::Low {
         None
+    } else {
+        match be.set_security_level(level) {
+            Ok(()) => None,
+            Err(e) => Some(format!("安全级别（{}）未生效：{e}", level.label())),
+        }
     };
 
     if args.iter().any(|a| a == "--dump-raw") {
@@ -204,16 +228,10 @@ fn main() {
                         Err(e) => format!("解除失败：{e}"),
                     });
                 }
-                Ok(Cmd::SetGuard { on }) => {
-                    notice = Some(match be.set_high_risk_guard(on) {
-                        Ok(()) => {
-                            if on {
-                                "高危端口防护已开启（入站新连接会被挡）".to_string()
-                            } else {
-                                "高危端口防护已关闭".to_string()
-                            }
-                        }
-                        Err(e) => format!("切换高危端口防护失败：{e}"),
+                Ok(Cmd::SetLevel { level }) => {
+                    notice = Some(match be.set_security_level(level) {
+                        Ok(()) => format!("安全级别已切到「{}」·{}", level.label(), level.desc()),
+                        Err(e) => format!("切换安全级别失败：{e}"),
                     });
                 }
                 Ok(Cmd::Release) => {

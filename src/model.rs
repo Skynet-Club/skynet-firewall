@@ -2,6 +2,46 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 安全级别。三档都只影响**入站**的自动拦截，应用级的按应用拦截另算。
+///
+/// - `Low`：只观测，不自动挡任何东西
+/// - `Medium`：挡远程控制与老明文协议（RDP/VNC/Telnet/SMB…）的新建连接
+/// - `High`：中级 + 数据库与管理面板（MySQL/Postgres/Redis/Mongo/ES/WinRM…）
+///
+/// 两档都排除回环：本机 zulip → redis(6379)/postgres(5432) 走的就是 input 链，
+/// 不排除 lo 的话「高级」会把自己的服务断掉。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityLevel {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl SecurityLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            SecurityLevel::Low => "低",
+            SecurityLevel::Medium => "中",
+            SecurityLevel::High => "高",
+        }
+    }
+
+    /// 底栏切换时显示在左侧的一句说明（要短，底栏只有一行）。
+    pub fn desc(self) -> &'static str {
+        match self {
+            SecurityLevel::Low => "低 · 只观测，不自动挡任何东西",
+            SecurityLevel::Medium => {
+                "中 · 挡掉 RDP / VNC / Telnet / SMB 等 11 个端口的入站新连接"
+            }
+            SecurityLevel::High => {
+                "高 · 再加 3306 / 5432 / 6379 / 11211 / 9200 等 10 个库与管理端口（仅外部）"
+            }
+        }
+    }
+}
+
 /// 一条网络连接。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Conn {
@@ -78,6 +118,9 @@ pub struct Snapshot {
     pub blocked_bytes: u64,
     /// 高危端口防护是否开着
     #[serde(default)]
+    pub security_level: SecurityLevel,
+    /// 旧字段：1.0.44 及以前是二态开关。留着让老快照仍能读，界面不再用它。
+    #[serde(default)]
     pub high_risk_guard: bool,
     /// 用户设的拦截规则总数（含应用当前没开着的）。界面统计用它，
     /// 而不是「当前生效的条数」——后者会随应用开关而跳动。
@@ -100,8 +143,8 @@ pub enum Cmd {
     /// `exe` 是发信号前用来核对进程身份的可执行路径：pid 会复用，
     /// 不核对就可能打死一个刚好占用了同一个 pid 的无关进程。
     Kill { key: String, exe: String },
-    /// 开关高危端口防护（input 链上挡 3389/5900 那批端口的新连接）。
-    SetGuard { on: bool },
+    /// 切换安全级别（决定 input 链上挡哪一批端口）。
+    SetLevel { level: SecurityLevel },
     /// 停掉整张拦截表、把所有进程迁回原 cgroup。GUI 关闭时发。
     Release,
     /// 退出。
@@ -160,6 +203,25 @@ mod tests {
         // 最长的字符串也不能超出一列："999.99 MB/s" 11 字符
         let (v, u) = human_rate(999_990_000.0);
         assert!(format!("{v} {u}").chars().count() <= 11);
+    }
+
+    /// 级别按小写序列化：写进 rules.json 的必须是 "low"/"medium"/"high"，
+    /// 界面的命令也是同一个词，两边不会各说一套。
+    #[test]
+    fn security_level_serializes_lowercase() {
+        assert_eq!(serde_json::to_string(&SecurityLevel::Low).unwrap(), "\"low\"");
+        assert_eq!(serde_json::to_string(&SecurityLevel::Medium).unwrap(), "\"medium\"");
+        assert_eq!(serde_json::to_string(&SecurityLevel::High).unwrap(), "\"high\"");
+        let c = Cmd::SetLevel {
+            level: SecurityLevel::High,
+        };
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"type":"set_level","level":"high"}"#
+        );
+        // 缺字段的快照也要读得出来（老 helper 发的 payload）
+        let snap: Snapshot = serde_json::from_str(r#"{"ts":1,"privileged":false,"apps":[]}"#).unwrap();
+        assert_eq!(snap.security_level, SecurityLevel::Medium, "缺省是中");
     }
 
     #[test]

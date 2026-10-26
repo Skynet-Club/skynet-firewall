@@ -12,7 +12,7 @@
 //! 为什么不按 pid 匹配：iptables 的 `--pid-owner` 早已从内核移除，nftables 也没有
 //! 按 pid 的匹配；按 socket 归属 cgroup 是当前内核唯一稳定的按进程手段。
 
-use crate::model::Conn;
+use crate::model::{Conn, SecurityLevel};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -36,7 +36,37 @@ pub const HIGH_RISK_PORTS: &[(u16, &str)] = &[
     (139, "NetBIOS"),
     (512, "rexec（明文）"),
     (513, "rlogin（明文）"),
+    (3306, "MySQL / MariaDB"),
+    (5432, "PostgreSQL"),
+    (6379, "Redis"),
+    (11211, "Memcached"),
+    (27017, "MongoDB"),
+    (9200, "Elasticsearch"),
+    (2375, "Docker API（未加密）"),
+    (5985, "WinRM（HTTP）"),
+    (5986, "WinRM（HTTPS）"),
+    (10000, "Webmin"),
 ];
+
+/// 中级挡这一批：远程控制 + 老明文协议。这些端口在本机正常工作里基本用不到，
+/// 被扫到就是风险。
+const MEDIUM_PORTS: &[u16] = &[3389, 5900, 5901, 5938, 4899, 23, 445, 135, 139, 512, 513];
+
+/// 高级再加这一批：数据库与管理面板。误暴露到公网就是被拖库/被控制。
+const HIGH_EXTRA_PORTS: &[u16] = &[3306, 5432, 6379, 11211, 27017, 9200, 2375, 5985, 5986, 10000];
+
+/// 某个级别要挡的端口。低 = 空。
+pub fn ports_for(level: SecurityLevel) -> Vec<u16> {
+    match level {
+        SecurityLevel::Low => Vec::new(),
+        SecurityLevel::Medium => MEDIUM_PORTS.to_vec(),
+        SecurityLevel::High => {
+            let mut v = MEDIUM_PORTS.to_vec();
+            v.extend_from_slice(HIGH_EXTRA_PORTS);
+            v
+        }
+    }
+}
 
 /// 从 `nft -j list table` 的输出里把所有 counter 加起来。
 fn parse_counters(json: &[u8]) -> (u64, u64) {
@@ -91,7 +121,7 @@ pub const RULES_FILE: &str = "/var/lib/skynet-firewall/rules.json";
 ///
 /// 开关用 `Option` 是刻意的：老版本的文件里没有这个键，调用方据此退回默认「开」，
 /// 而不是把它当成「用户关过」——升级不该悄悄改掉用户的安全设置。
-fn parse_rules_doc(text: &str) -> (std::collections::HashSet<String>, Option<bool>) {
+fn parse_rules_doc(text: &str) -> (std::collections::HashSet<String>, Option<SecurityLevel>) {
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) else {
         return (std::collections::HashSet::new(), None);
     };
@@ -100,8 +130,18 @@ fn parse_rules_doc(text: &str) -> (std::collections::HashSet<String>, Option<boo
         .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
         .map(|v| v.into_iter().collect())
         .unwrap_or_default();
-    let guard = doc.get("high_risk_guard").and_then(|v| v.as_bool());
-    (rules, guard)
+    // 新格式：security_level: "low"|"medium"|"high"
+    let level = doc
+        .get("security_level")
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_value::<SecurityLevel>(serde_json::Value::String(s.into())).ok())
+        // 旧格式：high_risk_guard: true/false → 中 / 低
+        .or_else(|| {
+            doc.get("high_risk_guard")
+                .and_then(|v| v.as_bool())
+                .map(|on| if on { SecurityLevel::Medium } else { SecurityLevel::Low })
+        });
+    (rules, level)
 }
 
 #[derive(Default)]
@@ -112,24 +152,24 @@ pub struct Guard {
     origins: HashMap<i32, String>,
     /// 用户设的持久规则。应用没开着的时候规则也留着，等它出现再拦。
     rules: std::collections::HashSet<String>,
-    /// 高危端口防护。默认开：这是「默认拦截」的那一半。
-    high_risk_guard: bool,
+    /// 安全级别。默认「中」：这是「默认拦截」的那一半。
+    level: SecurityLevel,
 }
 
 impl Guard {
     pub fn new() -> Self {
-        let (rules, guard_on) = Self::read_rules();
+        let (rules, level) = Self::read_rules();
         Self {
             blocked: HashMap::new(),
             origins: HashMap::new(),
             rules,
-            // 老版本的 rules.json 没有这个字段，缺省仍是「开」——默认拦截是产品取向，
-            // 不能因为升级把用户的防护悄悄关掉。
-            high_risk_guard: guard_on.unwrap_or(true),
+            // 老版本的 rules.json 没有这个字段，缺省「中」——默认拦截是产品取向，
+            // 不能因为升级把用户的防护悄悄关掉，也不能默认拉到「高」去挡数据库端口。
+            level: level.unwrap_or(SecurityLevel::Medium),
         }
     }
 
-    fn read_rules() -> (std::collections::HashSet<String>, Option<bool>) {
+    fn read_rules() -> (std::collections::HashSet<String>, Option<SecurityLevel>) {
         std::fs::read_to_string(RULES_FILE)
             .map(|t| parse_rules_doc(&t))
             .unwrap_or_default()
@@ -153,17 +193,17 @@ impl Guard {
         serde_json::json!({
             "version": 1,
             "rules": list,
-            "high_risk_guard": self.high_risk_guard,
+            "security_level": self.level,
         })
     }
 
-    pub fn high_risk_guard(&self) -> bool {
-        self.high_risk_guard
+    pub fn level(&self) -> SecurityLevel {
+        self.level
     }
 
-    /// 开关高危端口防护。改完立刻重写表，不等下一次快照。
-    pub fn set_high_risk_guard(&mut self, on: bool) -> Result<(), String> {
-        self.high_risk_guard = on;
+    /// 换安全级别。改完立刻重写表，不等下一次快照。
+    pub fn set_level(&mut self, level: SecurityLevel) -> Result<(), String> {
+        self.level = level;
         // 意图先落盘：nft 万一失败，重启后界面读回来的仍是用户选的那个值
         self.save_rules();
         self.apply()
@@ -401,8 +441,8 @@ impl Guard {
 
     /// 生成要交给 nft 的脚本。空字符串表示「什么都不用建」。
     fn build_script(&self) -> String {
-        // 没有任何要挡的东西（既没有应用规则、高危防护也关着）就不建表
-        if self.blocked.is_empty() && !self.high_risk_guard {
+        // 没有任何要挡的东西（既没有应用规则、级别又停在「低」）就不建表
+        if self.blocked.is_empty() && self.level == SecurityLevel::Low {
             return String::new();
         }
 
@@ -426,13 +466,16 @@ impl Guard {
         // 入站：挡高危端口的新连接。
         // 这里只能按端口、不能按进程——nft 的 socket 表达式只在 output 链有意义，
         // 入站方向的包根本没有"本机哪个 socket 在收"这个上下文。
-        if self.high_risk_guard {
-            let ports: Vec<String> = HIGH_RISK_PORTS.iter().map(|(p, _)| p.to_string()).collect();
+        let ports = ports_for(self.level);
+        if !ports.is_empty() {
+            let list: Vec<String> = ports.iter().map(|p| p.to_string()).collect();
             script.push_str("  chain in {\n");
             script.push_str("    type filter hook input priority 0; policy accept;\n");
+            // iifname != "lo" 不是可选项：zulip → redis(6379) / postgres(5432) 走的就是
+            // input 链，高级档不排除回环就会把自己的服务断掉。
             script.push_str(&format!(
-                "    tcp dport {{ {} }} ct state new counter drop\n",
-                ports.join(", ")
+                "    iifname != \"lo\" tcp dport {{ {} }} ct state new counter drop\n",
+                list.join(", ")
             ));
             script.push_str("  }\n");
         }
@@ -598,7 +641,7 @@ mod tests {
         g.blocked.clear();
         g.rules.clear();
 
-        g.high_risk_guard = true;
+        g.level = SecurityLevel::Medium;
         let on = g.build_script();
         assert!(on.contains("hook input"), "开着必须有 input 链:\n{on}");
         assert!(on.contains("3389"), "3389 要在拦截列表里:\n{on}");
@@ -606,8 +649,8 @@ mod tests {
         assert!(!on.contains(" 22,"), "不能把 SSH 挡了:\n{on}");
         println!("---SCRIPT---\n{on}---END---");
 
-        // 关掉之后，没有应用规则就完全不该建表
-        g.high_risk_guard = false;
+        // 低档 + 没有应用规则 = 完全不该建表
+        g.level = SecurityLevel::Low;
         assert!(g.build_script().is_empty(), "关掉且无应用规则时不该建表");
     }
 
@@ -632,33 +675,67 @@ mod tests {
         assert_eq!(g.rule_count(), 0);
     }
 
-    /// 高危防护开关要能跨重启：用户关掉之后不许自己弹回「开」，
-    /// 老版本文件没有这个字段时又必须保持默认开（不能当成关过）。
+    /// 安全级别要能跨重启，并且读得懂更老的二态字段（true → 中，false → 低）。
     #[test]
-    fn high_risk_switch_round_trips_through_rules_file() {
-        // 老格式：只有 rules，没有 high_risk_guard
-        let (rules, on) = parse_rules_doc(r#"{"version":1,"rules":["/usr/bin/wechat#1000"]}"#);
+    fn security_level_round_trips_and_reads_the_old_bool() {
+        // 最老的格式：只有 rules，没有开关也没有级别 → None，调用方给「中」
+        let (rules, lv) = parse_rules_doc(r#"{"version":1,"rules":["/usr/bin/wechat#1000"]}"#);
         assert_eq!(rules.len(), 1, "规则本身仍要读出来");
-        assert_eq!(on, None, "缺字段必须回 None，让调用方退回默认开");
+        assert_eq!(lv, None, "缺字段必须回 None，让调用方退回默认中");
 
-        // 用户关掉之后写进去的样子
-        let (rules, on) = parse_rules_doc(r#"{"version":1,"rules":[],"high_risk_guard":false}"#);
-        assert!(rules.is_empty());
-        assert_eq!(on, Some(false), "关掉的状态要读得回来");
+        // 1.0.44 的二态字段
+        let (_, lv) = parse_rules_doc(r#"{"version":1,"rules":[],"high_risk_guard":false}"#);
+        assert_eq!(lv, Some(SecurityLevel::Low));
+        let (_, lv) = parse_rules_doc(r#"{"version":1,"rules":[],"high_risk_guard":true}"#);
+        assert_eq!(lv, Some(SecurityLevel::Medium));
 
-        // 坏文件不能 panic，也不能当成「关」
-        let (rules, on) = parse_rules_doc("not json");
-        assert!(rules.is_empty());
-        assert_eq!(on, None);
+        // 新格式：三档
+        let (_, lv) = parse_rules_doc(r#"{"version":1,"rules":[],"security_level":"high"}"#);
+        assert_eq!(lv, Some(SecurityLevel::High));
+        let (_, lv) = parse_rules_doc(r#"{"version":1,"rules":[],"security_level":"low"}"#);
+        assert_eq!(lv, Some(SecurityLevel::Low));
 
-        // 写出去的文档必须带这个键（读回来能对上）
+        // 坏文件不能 panic，也不能当成某一档
+        let (_, lv) = parse_rules_doc("not json");
+        assert_eq!(lv, None);
+
+        // 写盘用的文档必须能被同一个解析器读回（避免「测试手抄一份结构」的自洽绿灯）
         let mut g = Guard::new();
-        g.high_risk_guard = false;
+        g.level = SecurityLevel::High;
         assert_eq!(
             parse_rules_doc(&g.rules_doc().to_string()).1,
-            Some(false),
-            "写盘用的文档必须能被同一个解析器读回"
+            Some(SecurityLevel::High),
+            "写盘和读盘必须同源"
         );
+    }
+
+    /// 三档的端口集合必须是「低 ⊂ 中 ⊂ 高」，高级真的覆盖数据库与管理面板。
+    #[test]
+    fn security_levels_widen_the_port_set() {
+        assert!(ports_for(SecurityLevel::Low).is_empty(), "低档不自动挡任何端口");
+        let medium = ports_for(SecurityLevel::Medium);
+        let high = ports_for(SecurityLevel::High);
+        assert_eq!(medium.len(), 11, "中级 11 个：{medium:?}");
+        assert_eq!(high.len(), 21, "高级 21 个：{high:?}");
+        assert!(medium.iter().all(|p| high.contains(p)), "高级必须包含中级");
+        assert!(high.contains(&6379) && high.contains(&3306), "高级要挡数据库端口");
+        assert!(!medium.contains(&6379), "中级不碰数据库端口");
+        for lv in [SecurityLevel::Low, SecurityLevel::Medium, SecurityLevel::High] {
+            assert!(!ports_for(lv).contains(&22), "SSH 任何一档都不能挡");
+        }
+    }
+
+    /// 入站规则必须排除回环：zulip → redis(6379)/postgres(5432) 走的就是 input 链。
+    #[test]
+    fn inbound_rule_excludes_loopback() {
+        let mut g = Guard::new();
+        g.blocked.clear();
+        g.level = SecurityLevel::High;
+        let script = g.build_script();
+        assert!(script.contains("iifname != \"lo\""), "必须排除 lo：\n{script}");
+        assert!(script.contains("6379"), "高级要挡 6379：\n{script}");
+        assert!(script.contains("ct state new"), "只挡新建连接：\n{script}");
+        assert!(script.contains("policy accept"), "默认放行：\n{script}");
     }
 
     #[test]
@@ -674,7 +751,7 @@ mod tests {
     #[test]
     fn nft_script_only_ever_drops_our_own_cgroups() {
         let mut g = Guard::new();
-        g.high_risk_guard = false; // 只看 out 链
+        g.level = SecurityLevel::Low; // 只看 out 链
         g.blocked.insert("/usr/bin/x#0".into(), vec![]);
         // 用真实生成函数，别再手抄一份规则串——抄本改了、正本没改，测试还是绿的
         let script = g.build_script();
