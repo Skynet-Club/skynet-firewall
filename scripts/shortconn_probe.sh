@@ -42,7 +42,6 @@ rm -f "$BPF_OUT" "$SS_OUT" "$REPORT"
 # ① 内核视角：数 probe-shortconn 发起的 connect 次数
 bpftrace -e '
 tracepoint:syscalls:sys_enter_connect /comm == "probe-shortconn" / { @connects = count(); }
-interval:s:2 { printf("TICK n=%d\n", @connects); }
 ' >"$BPF_OUT" 2>&1 &
 BPF=$!
 sleep 1
@@ -50,8 +49,8 @@ sleep 1
 # ② 应用视角：1 秒一次 ss（跟采集器完全同一个口径）
 (
   for _ in $(seq 1 "$DUR"); do
-    echo "---"
-    ss -tan state established 2>/dev/null | tail -n +2 | awk '{print $4, $5}'
+    n=$(ss -tanp state established 2>/dev/null | grep -c 'probe-shortconn')
+    echo "TICK $n"
     sleep 1
   done
 ) >"$SS_OUT" 2>&1 &
@@ -83,37 +82,29 @@ wait "$SS" 2>/dev/null
   [ -n "$CONNECTS" ] || CONNECTS=$(grep -o 'n=[0-9]*' "$BPF_OUT" | tail -1 | cut -d= -f2)
   echo "   内核记到的 connect 次数：${CONNECTS:-（bpftrace 没有输出，看第 ③ 段）}"
   echo
-  echo "② 应用（ss 每秒一次，ESTABLISHED 里出现过的不同连接）"
-  python3 - "$SS_OUT" <<'PY'
+  echo "② 应用（ss 每秒一次，只数探针自己的连接）"
+  python3 - "$SS_OUT" "${CONNECTS:-0}" <<'PY'
 import sys
-from collections import defaultdict
 
 path = sys.argv[1]
-seen = set()
+kernel = int(sys.argv[2]) if sys.argv[2].isdigit() else 0
 ticks = 0
-rows = 0
-cur = []
+seen_total = 0
+hit_ticks = 0
 for line in open(path, errors='replace'):
-    line = line.rstrip('\n')
-    if line == '---':
-        if cur:
-            ticks += 1
-            for r in cur:
-                parts = r.split()
-                if len(parts) >= 2:
-                    rows += 1
-                    seen.add((parts[0], parts[1]))
-        cur = []
-    elif line.strip():
-        cur.append(line)
-if cur:
+    line = line.strip()
+    if not line.startswith('TICK'):
+        continue
     ticks += 1
-    for r in cur:
-        parts = r.split()
-        if len(parts) >= 2:
-            rows += 1
-            seen.add((parts[0], parts[1]))
-print(f"   采样 {ticks} 次，累计看到 {rows} 行，去重后 {len(seen)} 个不同连接")
+    n = int(line.split()[1])
+    seen_total += n
+    if n > 0:
+        hit_ticks += 1
+print(f"   采样 {ticks} 次，其中 {hit_ticks} 次抓到过探针的连接，累计 {seen_total} 条")
+if kernel:
+    miss = max(0, kernel - seen_total)
+    print(f"   内核记了 {kernel} 次 connect，采样只看到 {seen_total} 条 → 盲区 {miss}/{kernel}"
+          f"（{miss * 100 // kernel}%）")
 PY
   echo
   echo "③ bpftrace 的错误（如果有）"

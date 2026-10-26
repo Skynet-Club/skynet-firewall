@@ -52,10 +52,28 @@ pub mod linux {
                 }
                 Err(e) => Some(format!("{e}；界面显示 IP，不显示域名")),
             };
+            // 连接事件源（bpftrace）：补上每秒扫 ss 看不到的短连接。
+            // 起不来就安静降级——界面上的「新建连接」显示 0，其余一切照旧。
+            let mut events_note = None;
+            match crate::ebpf::ConnEvents::spawn() {
+                Some(ev) => {
+                    let ev = std::sync::Arc::new(ev);
+                    sampler.attach_events(ev.clone());
+                    // 起来之后才暴露的错（比如内核不支持这个 tracepoint）也要如实说
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    events_note = ev.note();
+                }
+                None => {
+                    events_note = Some("连接事件源不可用（需要 root 与 bpftrace）；短连接会漏记".to_string());
+                }
+            }
             Self {
                 sampler,
                 guard: Guard::new(),
-                capture_note,
+                capture_note: match (capture_note, events_note) {
+                    (Some(a), Some(b)) => Some(format!("{a}；{b}")),
+                    (a, b) => a.or(b),
+                },
             }
         }
     }

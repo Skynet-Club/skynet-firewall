@@ -304,6 +304,8 @@ pub struct Sampler {
     names: Option<Arc<Mutex<NameCache>>>,
     /// pid → (启动时刻, 会话标签)。缓存跨轮复用；启动时刻变了 = pid 被复用，重算。
     sessions: HashMap<i32, (u64, String)>,
+    /// eBPF 连接事件源（只有 root 起得来）。None = 退回每秒扫 ss 的口径。
+    events: Option<Arc<crate::ebpf::ConnEvents>>,
 }
 
 impl Default for Sampler {
@@ -325,10 +327,16 @@ impl Sampler {
             seen: HashMap::new(),
             names: None,
             sessions: HashMap::new(),
+            events: None,
         }
     }
 
     /// 把抓包线程的域名缓存接进来。没有就保持 None（界面显示 IP）。
+    /// 接上连接事件源。它负责回答「ss 采样看不到的那些连接」。
+    pub fn attach_events(&mut self, events: Arc<crate::ebpf::ConnEvents>) {
+        self.events = Some(events);
+    }
+
     pub fn attach_names(&mut self, names: Arc<Mutex<NameCache>>) {
         self.names = Some(names);
     }
@@ -565,6 +573,21 @@ impl Sampler {
         }
 
         let mut apps: Vec<AppNet> = apps.into_values().collect();
+
+        // 把这一秒的 connect 事件按 pid 归到应用上。
+        // 不归属任何应用的 pid（系统进程）直接丢掉——它们不在列表里，记了也没处显示。
+        if let Some(ev) = self.events.as_ref() {
+            let per_pid = ev.take();
+            if !per_pid.is_empty() {
+                for app in apps.iter_mut() {
+                    app.connects_per_sec = app
+                        .pids
+                        .iter()
+                        .filter_map(|p| per_pid.get(p).copied())
+                        .sum();
+                }
+            }
+        }
         for a in &mut apps {
             if let Some((tu, td)) = self.totals.get(&a.key) {
                 a.total_up = *tu;

@@ -41,6 +41,9 @@ pub enum Record {
         session: String,
         up: u64,
         down: u64,
+        /// 这一分钟新建的对外连接数（eBPF 口径；没有事件源时为 0）
+        #[serde(default)]
+        connects: u64,
     },
     /// 一次动作：谁、对谁、做什么、成没成。
     Action {
@@ -237,15 +240,23 @@ pub fn parse_lines(text: &str) -> Vec<Record> {
 pub fn flow_deltas(
     prev: &mut HashMap<String, (u64, u64)>,
     apps: &[crate::model::AppNet],
-) -> Vec<(String, String, String, u64, u64)> {
+) -> Vec<(String, String, String, u64, u64, u64)> {
     let mut out = Vec::new();
     for a in apps {
         match prev.get(&a.key).copied() {
             Some((pu, pd)) => {
                 let du = a.total_up.saturating_sub(pu);
                 let dd = a.total_down.saturating_sub(pd);
-                if du > 0 || dd > 0 {
-                    out.push((a.key.clone(), a.name.clone(), a.session.clone(), du, dd));
+                // 连接事件不是累计值，没法差分：它就是「这一秒新建了几个」，直接带上
+                if du > 0 || dd > 0 || a.connects_per_sec > 0 {
+                    out.push((
+                        a.key.clone(),
+                        a.name.clone(),
+                        a.session.clone(),
+                        du,
+                        dd,
+                        a.connects_per_sec,
+                    ));
                 }
             }
             // 首次见到这个应用：只立基线
@@ -266,8 +277,8 @@ pub struct FlowBucket {
     run: u64,
     /// 当前桶属于哪一分钟
     minute: Option<u64>,
-    /// key → (name, session, up, down)
-    acc: HashMap<String, (String, String, u64, u64)>,
+    /// key → (name, session, up, down, connects)
+    acc: HashMap<String, (String, String, u64, u64, u64)>,
 }
 
 impl FlowBucket {
@@ -282,7 +293,7 @@ impl FlowBucket {
     pub fn push(
         &mut self,
         ts: u64,
-        deltas: &[(String, String, String, u64, u64)],
+        deltas: &[(String, String, String, u64, u64, u64)],
     ) -> Option<Vec<Record>> {
         let minute = ts / 60;
         let mut flushed = None;
@@ -294,12 +305,13 @@ impl FlowBucket {
         } else {
             self.minute = Some(minute);
         }
-        for (key, name, session, up, down) in deltas {
+        for (key, name, session, up, down, connects) in deltas {
             let e = self.acc.entry(key.clone()).or_insert_with(|| {
-                (name.clone(), session.clone(), 0, 0)
+                (name.clone(), session.clone(), 0, 0, 0)
             });
             e.2 += up;
             e.3 += down;
+            e.4 += connects;
         }
         flushed
     }
@@ -308,8 +320,8 @@ impl FlowBucket {
     pub fn drain(&mut self) -> Vec<Record> {
         let ts = self.minute.map(|m| m * 60).unwrap_or(0);
         let mut out = Vec::new();
-        for (key, (name, session, up, down)) in self.acc.drain() {
-            if up == 0 && down == 0 {
+        for (key, (name, session, up, down, connects)) in self.acc.drain() {
+            if up == 0 && down == 0 && connects == 0 {
                 continue; // 一分钟没动过的应用不值得记一行
             }
             out.push(Record::Flow {
@@ -320,6 +332,7 @@ impl FlowBucket {
                 session,
                 up,
                 down,
+                connects,
             });
         }
         out
@@ -352,6 +365,7 @@ mod tests {
             session: "hermes(1)".into(),
             up,
             down,
+            connects: 0,
         }
     }
 
@@ -433,7 +447,14 @@ mod tests {
         let base = 1_700_000_000u64; // 对齐到分钟边界
         let minute = base / 60 * 60;
         let d = |up: u64, down: u64| {
-            vec![("/usr/bin/curl#1000".to_string(), "curl".to_string(), "hermes(1)".to_string(), up, down)]
+            vec![(
+                "/usr/bin/curl#1000".to_string(),
+                "curl".to_string(),
+                "hermes(1)".to_string(),
+                up,
+                down,
+                0u64,
+            )]
         };
         // 同一分钟三帧
         assert!(b.push(minute + 1, &d(10, 20)).is_none());

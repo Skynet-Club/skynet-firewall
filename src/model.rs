@@ -83,6 +83,10 @@ pub struct AppNet {
     pub down_bps: f64,
     pub total_up: u64,
     pub total_down: u64,
+    /// 本采样周期（约 1 秒）新建的对外连接数。来自 eBPF 的 connect 事件，
+    /// 补上 ss 采样看不到的短连接（实测盲区 200/200）。没有事件源时恒为 0。
+    #[serde(default)]
+    pub connects_per_sec: u64,
     pub blocked: bool,
     /// 谁拉起的这个应用（通常是 agent 或终端）。空 = 祖先链上没有有意义的东西，
     /// 界面就不显示这一行，不编一个假来源。

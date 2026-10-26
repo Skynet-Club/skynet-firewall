@@ -1,5 +1,26 @@
 # 更新日志
 
+## 1.0.50
+
+连接事件源（eBPF）：补上「每秒扫一次 /proc」看不见的连接。
+
+先量了盲区：50 条短连接（每条 connect 完立刻关，域名解析出 4 个地址 → 200 次 connect），
+采集器 1 秒采样 20 次，**一次都没抓到 —— 盲区 200/200**。agent 的请求就是这种几百毫秒的东西。
+
+- `src/ebpf.rs`：bpftrace 挂 `sys_enter_connect`，按 pid 计数，每秒交出增量
+  - 只统计 AF_INET / AF_INET6：不过滤的话 X11、dbus 的 unix socket connect 会灌进数字
+  - 为什么用 bpftrace 而不是 aya / libbpf-rs：本机没有 clang（aya 的 eBPF 侧要 nightly + clang），
+    bpftrace 已经装好；只挂一个 tracepoint，开销可忽略
+  - 起不来（没 root / 没装 / 内核不支持）就安静降级回 ss 口径，并在界面上说明
+- `AppNet.connects_per_sec`：本采样周期新建的对外连接数；账本 `Flow.connects` 逐秒累加成每分钟
+- 详情卡加一行「新建连接 X / 分钟」（60 秒滚动窗口；没有事件源时不显示，不摆一个恒为 0 的噪音行）
+
+实测（改后）：固定发 51 次 connect（50 次短连接 + 1 条长连接），账本记到 **53 次**
+（多出的 2 次来自机器上同名进程的并发连接）；同一时刻 ss 口径仍是 0。界面显示 hermes 62 / 分钟。
+
+测试 74 → 77：bpftrace 输出行解析、噪音行（`Attached 2 probes` / `@c: 3` / 非数字 pid）不算数据、
+60 秒滚动窗口的边界。
+
 ## 1.0.49
 
 持久化账本：把「此刻」变成「可回溯」。

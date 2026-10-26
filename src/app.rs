@@ -155,6 +155,9 @@ pub struct Sentinel {
     level_hint_at: Option<std::time::Instant>,
     /// QA：钉住档位时让那句说明一直显示，静态截图才截得到。
     qa_hold_hint: bool,
+    /// 每个应用「最近 60 秒新建了多少连接」的滚动窗口。
+    /// 单看一秒抖动太大（一次请求要连 4 个地址就是 4），一分钟窗口才读得出趋势。
+    conn_rings: std::collections::HashMap<String, crate::ebpf::ConnRing>,
 }
 
 /// 用户点关闭时该怎么处理
@@ -339,6 +342,7 @@ impl Sentinel {
             level_pending: qa_level,
             level_hint_at: qa_level.map(|_| std::time::Instant::now()),
             qa_hold_hint: qa_level.is_some(),
+            conn_rings: std::collections::HashMap::new(),
         }
     }
 
@@ -382,6 +386,7 @@ impl Sentinel {
             level_pending: None,
             level_hint_at: None,
             qa_hold_hint: false,
+            conn_rings: std::collections::HashMap::new(),
         }
     }
 
@@ -490,6 +495,15 @@ impl Sentinel {
                 if snap.ts != self.last_snap_ts {
                     self.last_snap_ts = snap.ts;
                     self.push_waves(&snap);
+                    // 每秒推进一格「新建连接」窗口；消失的应用顺手清掉，不攒垃圾
+                    for a in &snap.apps {
+                        self.conn_rings
+                            .entry(a.key.clone())
+                            .or_default()
+                            .push(a.connects_per_sec);
+                    }
+                    let live: Vec<String> = snap.apps.iter().map(|a| a.key.clone()).collect();
+                    self.conn_rings.retain(|k, _| live.contains(k));
                     got = true;
                 }
                 // helper 是 root，它的成功/失败界面看不到，只能靠这条通道回传。
@@ -1391,6 +1405,15 @@ impl Sentinel {
                 kv(ui, "用户", &format!("{}（uid {}）", app.user, app.uid));
                 kv(ui, "进程", &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)));
                 kv(ui, "连接", &format!("{} 条", app.conns));
+                // 只有事件源真的在跑才显示；没有就别摆一个恒为 0 的噪音行
+                let conns_per_min = self
+                    .conn_rings
+                    .get(&app.key)
+                    .map(|r| r.sum())
+                    .unwrap_or(0);
+                if conns_per_min > 0 {
+                    kv(ui, "新建连接", &format!("{conns_per_min} / 分钟"));
+                }
                 kv(ui, "监听端口", &ports_detail(&app.listen_ports));
                 if !app.domains.is_empty() {
                     // 跟端口一个口径：前三个列出，多了给计数，别撑爆一行
