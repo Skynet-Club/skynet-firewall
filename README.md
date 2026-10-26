@@ -29,6 +29,7 @@
 | 应用 | `/proc/<pid>/exe` + `comm`（同一程序多开按「exe + uid」归并） |
 | 厂商 | 常见应用映射表 → `dpkg -S` 反查包 → 安装形态兜底（snap / flatpak / /opt / 本地） |
 | 用户 | 连接的 socket uid → `/etc/passwd`；非当前用户带黄点 |
+| 会话 | 进程父链 → 第一个不是 shell、不是 systemd、也不是它自己的祖先（"谁在动手"） |
 | 端口 | `ss` 里的 LISTEN 端口 |
 | 域名 | TLS ClientHello 的 SNI，或 DNS 响应里**被查的那个名字**（不是 CDN 链末端）；都要 root 抓包 |
 | 上行/下行 | `ss -tanie` 的 `bytes_acked` / `bytes_received`，两次采样差分 |

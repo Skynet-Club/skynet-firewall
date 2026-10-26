@@ -173,6 +173,28 @@ pub fn inode_to_pids(want: &HashSet<u64>) -> HashMap<u64, Vec<i32>> {
 pub struct ProcInfo {
     pub exe: String,
     pub name: String,
+    /// 父进程。往上走才能回答「谁拉起了它」——agent 调的工具都是短命子进程。
+    pub ppid: i32,
+    /// 进程启动时刻（/proc/pid/stat 第 22 字段）。pid 会复用，用它判断缓存是否过期。
+    pub started: u64,
+}
+
+/// 读 /proc/<pid>/stat 里的 (ppid, starttime, comm)。
+///
+/// comm 可能带空格和括号（`python3 (deleted)`），所以不能按空格切，要从最后一个 `)` 之后切；
+/// 之后 rest[0] 是字段 3(state)、rest[1] 是字段 4(ppid)、rest[19] 是字段 22(starttime)。
+fn read_stat(pid: i32) -> Option<(i32, u64, String)> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = s.rfind(')')?;
+    let open = s.find('(')?;
+    if open >= close {
+        return None;
+    }
+    let comm = s[open + 1..close].to_string();
+    let rest: Vec<&str> = s[close + 1..].split_whitespace().collect();
+    let ppid = rest.get(1)?.parse().ok()?;
+    let started = rest.get(19)?.parse().ok()?;
+    Some((ppid, started, comm))
 }
 
 pub fn proc_info(pid: i32) -> Option<ProcInfo> {
@@ -180,8 +202,16 @@ pub fn proc_info(pid: i32) -> Option<ProcInfo> {
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .unwrap_or_default();
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .map(|s| s.trim().to_string())
+    let stat = read_stat(pid);
+    let name = stat
+        .as_ref()
+        .map(|(_, _, c)| c.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map(|s| s.trim().to_string())
+                .ok()
+        })
         .unwrap_or_default();
     if exe.is_empty() && name.is_empty() {
         return None;
@@ -193,10 +223,52 @@ pub fn proc_info(pid: i32) -> Option<ProcInfo> {
         .trim_end_matches(" (deleted)")
         .to_string();
     let name = if name.is_empty() { base } else { name };
+    let (ppid, started) = stat.map(|(p, s, _)| (p, s)).unwrap_or((0, 0));
     Some(ProcInfo {
         exe: if exe.is_empty() { name.clone() } else { exe },
         name,
+        ppid,
+        started,
     })
+}
+
+/// 从祖先链里挑出「这个进程属于谁」。
+///
+/// `chain` 是从目标进程往上走、由近及远的 `(pid, name, exe)`。跳过 shell 与提权桥
+/// ——`sh -c "curl …"` 这种中间层对「谁在动手」没有信息量。
+/// 找不到有意义的祖先就返回空串：人来手敲的命令不硬编一个假来源。
+pub fn session_label(chain: &[(i32, String, String)], self_exe: &str) -> String {
+    const BRIDGES: &[&str] = &[
+        "sh", "bash", "dash", "zsh", "fish", "ksh", "sudo", "pkexec", "doas", "env", "timeout",
+        "xargs", "nohup", "setsid", "script", "run-parts",
+    ];
+    for (pid, name, exe) in chain {
+        if *pid <= 1 {
+            continue;
+        }
+        // 同一程序自拉自的（feishu→feishu、chrome→chrome）不算「谁在动手」：
+        // 实测里那会显示成「feishu 被 feishu 拉起」，等于没回答
+        if !self_exe.is_empty() && exe == self_exe {
+            continue;
+        }
+        let base = exe
+            .rsplit('/')
+            .next()
+            .unwrap_or(exe)
+            .trim_end_matches(" (deleted)")
+            .to_ascii_lowercase();
+        let lname = name.to_ascii_lowercase();
+        if BRIDGES.contains(&base.as_str()) || BRIDGES.contains(&lname.as_str()) {
+            continue;
+        }
+        if base.starts_with("systemd") || lname.starts_with("systemd") {
+            continue;
+        }
+        let label = if name.is_empty() { base.as_str() } else { name.as_str() };
+        let label: String = label.chars().take(20).collect();
+        return format!("{label}({pid})");
+    }
+    String::new()
 }
 
 fn load_users() -> HashMap<u32, String> {
@@ -230,6 +302,8 @@ pub struct Sampler {
     /// IP → 域名。由抓包线程填、采样线程读，两边共用一个 Arc<Mutex<_>>。
     /// None = 没起抓包（非 root），域名留空。
     names: Option<Arc<Mutex<NameCache>>>,
+    /// pid → (启动时刻, 会话标签)。缓存跨轮复用；启动时刻变了 = pid 被复用，重算。
+    sessions: HashMap<i32, (u64, String)>,
 }
 
 impl Default for Sampler {
@@ -250,6 +324,7 @@ impl Sampler {
             totals: HashMap::new(),
             seen: HashMap::new(),
             names: None,
+            sessions: HashMap::new(),
         }
     }
 
@@ -271,6 +346,31 @@ impl Sampler {
             .ok()
             .and_then(|c| c.get(&ip).map(|s| s.to_string()))
             .unwrap_or_default()
+    }
+
+    /// 这个进程是谁拉起来的：agent、终端，还是找不到。
+    fn session_for(&mut self, pid: i32, info: &ProcInfo) -> String {
+        if let Some((started, label)) = self.sessions.get(&pid) {
+            if *started == info.started {
+                return label.clone();
+            }
+        }
+        let mut chain = Vec::new();
+        let mut cur = info.ppid;
+        for _ in 0..12 {
+            if cur <= 1 {
+                break;
+            }
+            let Some(p) = proc_info(cur) else { break };
+            chain.push((cur, p.name.clone(), p.exe.clone()));
+            if p.ppid == cur {
+                break;
+            }
+            cur = p.ppid;
+        }
+        let label = session_label(&chain, &info.exe);
+        self.sessions.insert(pid, (info.started, label.clone()));
+        label
     }
 
     pub fn set_blocked(&mut self, key: &str, on: bool) {
@@ -358,6 +458,11 @@ impl Sampler {
             let pid = pids.iter().min().copied();
             let info = pid.and_then(|p| pinfo.get(&p).cloned());
             let exe = info.as_ref().map(|i| i.exe.clone()).unwrap_or_else(|| "".to_string());
+            // 会话身份：这条连接是谁拉起的（agent 调的工具都是短命子进程，答这个要靠父链）
+            let session = match (pid, info.as_ref()) {
+                (Some(p), Some(i)) => self.session_for(p, i),
+                _ => String::new(),
+            };
             let key = format!("{exe}#{}", c.uid);
 
             let entry = apps.entry(key.clone()).or_insert_with(|| AppNet {
@@ -390,6 +495,7 @@ impl Sampler {
                     .unwrap_or_else(|| format!("uid {}", c.uid)),
                 mine: c.uid == my_uid,
                 blocked: self.blocked.contains(&key),
+                session: session.clone(),
                 ..Default::default()
             });
 
@@ -563,6 +669,50 @@ LISTEN 0      4096                 [::1]:631               [::]:*  uid:0 ino:123
         let dt = s.prev_at.unwrap().elapsed().as_secs_f64();
         let up = (2100u64 - 100) as f64 / dt;
         assert!((up - 1000.0).abs() < 20.0, "got {up}");
+    }
+
+    /// 会话身份：链上第一个「不是 shell、不是 systemd」的祖先是发起者。
+    /// 链从目标进程的父进程开始（不含自己），所以 agent 直接 fork 的 curl 会落到 agent 头上。
+    #[test]
+    fn session_is_the_first_non_bridge_ancestor() {
+        // curl 的父是 bash（sh -c 那种），再上是 hermes
+        let chain = vec![
+            (1900, "bash".to_string(), "/usr/bin/bash".to_string()),
+            (
+                2050,
+                "hermes".to_string(),
+                "/home/skynet/.hermes/tools/python3.14".to_string(),
+            ),
+            (1, "systemd".to_string(), "/usr/lib/systemd/systemd".to_string()),
+        ];
+        assert_eq!(session_label(&chain, "/usr/bin/curl"), "hermes(2050)");
+        // 同一程序自拉自的祖先要跳过，继续往上找谁在动手
+        let self_chain = vec![
+            (300, "feishu".to_string(), "/opt/feishu/feishu".to_string()),
+            (400, "bash".to_string(), "/usr/bin/bash".to_string()),
+            (500, "xfce4-panel".to_string(), "/usr/bin/xfce4-panel".to_string()),
+        ];
+        assert_eq!(session_label(&self_chain, "/opt/feishu/feishu"), "xfce4-panel(500)");
+
+        // 只有 shell：人来手敲的，不编一个来源
+        let chain = vec![
+            (100, "sh".to_string(), "/usr/bin/sh".to_string()),
+            (1, "systemd".to_string(), "/usr/lib/systemd/systemd".to_string()),
+        ];
+        assert_eq!(session_label(&chain, "/usr/bin/curl"), "");
+
+        // 空链
+        assert_eq!(session_label(&[], "/usr/bin/curl"), "");
+    }
+
+    /// 名字长了要截断，但 pid 必须留住——它是唯一能把「会话」和进程对上的东西。
+    #[test]
+    fn session_label_is_bounded() {
+        let long = "a".repeat(60);
+        let chain = vec![(77, long, "/x/y".to_string())];
+        let got = session_label(&chain, "/usr/bin/curl");
+        assert!(got.chars().count() <= 24, "{got}");
+        assert!(got.ends_with("(77)"), "{got}");
     }
 
     #[test]

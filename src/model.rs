@@ -44,6 +44,10 @@ pub struct AppNet {
     pub total_up: u64,
     pub total_down: u64,
     pub blocked: bool,
+    /// 谁拉起的这个应用（通常是 agent 或终端）。空 = 祖先链上没有有意义的东西，
+    /// 界面就不显示这一行，不编一个假来源。
+    #[serde(default)]
+    pub session: String,
     /// 这个应用正在跟哪些域名说话（去重，最多 8 个；抓不到就是空）。
     #[serde(default)]
     pub domains: Vec<String>,

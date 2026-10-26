@@ -1107,6 +1107,19 @@ impl Sentinel {
                     let was_clicked = row_resp.clicked();
                     // 列宽必然截断（长应用名、长厂商、路径），悬停给出完整信息，
                     // 不然那些省略号后面是什么就永远看不到
+                    let extra = format!(
+                        "{}{}",
+                        if app.session.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n会话：{}", app.session)
+                        },
+                        if app.domains.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n域名：{}", app.domains.join("、"))
+                        }
+                    );
                     row_resp.on_hover_text(format!(
                         "{}\n{}\n{}\n{} 个进程 · {} 条连接{}",
                         app.name,
@@ -1114,11 +1127,7 @@ impl Sentinel {
                         short_exe(&app.exe),
                         app.pids.len(),
                         app.conns,
-                        if app.domains.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\n域名：{}", app.domains.join("、"))
-                        }
+                        extra
                     ));
                     if was_clicked {
                         clicked_row = Some(app.key.clone());
@@ -1268,6 +1277,9 @@ impl Sentinel {
                 ui.add_space(10.0);
 
                 kv(ui, "可执行文件", &short_exe(&app.exe));
+                if !app.session.is_empty() {
+                    kv(ui, "会话", &app.session);
+                }
                 kv(ui, "用户", &format!("{}（uid {}）", app.user, app.uid));
                 kv(ui, "进程", &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)));
                 kv(ui, "连接", &format!("{} 条", app.conns));
