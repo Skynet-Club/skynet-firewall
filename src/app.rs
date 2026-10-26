@@ -155,8 +155,6 @@ pub struct Sentinel {
     level_hint_at: Option<std::time::Instant>,
     /// QA：钉住档位时让那句说明一直显示，静态截图才截得到。
     qa_hold_hint: bool,
-    /// 应用图标缓存。RefCell 是为了在只拿到 &self 的绘制闭包里也能懒加载。
-    icons: std::cell::RefCell<crate::appicon::AppIcons>,
 }
 
 /// 用户点关闭时该怎么处理
@@ -341,7 +339,6 @@ impl Sentinel {
             level_pending: qa_level,
             level_hint_at: qa_level.map(|_| std::time::Instant::now()),
             qa_hold_hint: qa_level.is_some(),
-            icons: std::cell::RefCell::new(crate::appicon::AppIcons::new()),
         }
     }
 
@@ -385,7 +382,6 @@ impl Sentinel {
             level_pending: None,
             level_hint_at: None,
             qa_hold_hint: false,
-            icons: std::cell::RefCell::new(crate::appicon::AppIcons::new()),
         }
     }
 
@@ -1257,18 +1253,6 @@ impl Sentinel {
                         );
                     }
                     let name_x = if app.mine { x } else { x + 10.0 };
-                    // 应用图标：认得出才画（服务类进程没有桌面图标），
-                    // 但槽位固定 18px——有没有图标，名字都从同一条竖线开始。
-                    const ICON_SLOT: f32 = 18.0;
-                    if let Some(tex) = self.icons.borrow_mut().texture_for(ui.ctx(), &app.exe) {
-                        let r = Rect::from_min_size(pos2(name_x, y - 8.0), vec2(16.0, 16.0));
-                        ui.painter().image(
-                            tex,
-                            r,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
                     // 监听高危端口的应用名字用警示色，扫一眼就能挑出来
                     let has_risk = app
                         .listen_ports
@@ -1281,16 +1265,7 @@ impl Sentinel {
                     } else {
                         theme::TEXT
                     };
-                    cell_text(
-                        ui,
-                        name_x + ICON_SLOT,
-                        y,
-                        C_NAME - 14.0 - ICON_SLOT,
-                        &app.name,
-                        name_color,
-                        false,
-                        12.0,
-                    );
+                    cell_text(ui, name_x, y, C_NAME - 14.0, &app.name, name_color, false, 12.0);
                     x += C_NAME;
 
                     cell_text(ui, x, y, C_VENDOR - 8.0, &app.vendor, theme::DIM, false, 11.5);
@@ -1381,17 +1356,6 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // 应用图标：18px 固定槽位（没有就留空），名字始终从同一竖线开始
-                    let tex = self.icons.borrow_mut().texture_for(ui.ctx(), &app.exe);
-                    match tex {
-                        Some(id) => {
-                            ui.add(egui::Image::new((id, egui::vec2(18.0, 18.0))));
-                            ui.add_space(2.0);
-                        }
-                        None => {
-                            ui.add_space(20.0);
-                        }
-                    }
                     ui.add(
                         egui::Label::new(RichText::new(&app.name).size(14.0).color(theme::TEXT))
                             .truncate(),
