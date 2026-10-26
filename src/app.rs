@@ -1005,7 +1005,7 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // 一律截断：长错误消息曾经会把右边那组方向控件挤掉
+                    // 一律截断：长错误消息曾经把底栏右边那组控件挤掉过
                     if let Some((msg, color)) = &self.notice {
                         ui.add(
                             egui::Label::new(RichText::new(msg).size(11.0).color(*color))
@@ -1028,30 +1028,6 @@ impl Sentinel {
                             .truncate(),
                         );
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 两组控件之间的间距：默认 8px 的基础上加 0.6 倍 → 12.8px
-                        ui.spacing_mut().item_spacing.x = 8.0 * 1.6;
-                        // 从右往左排：先加的贴最右
-                        let now = std::time::Instant::now();
-                        // QA 旋钮把灯钉在「正在闪」的亮度上，静态截图才能核对
-                        let fixed = self.blink_fixed;
-                        let down = if fixed > 0.0 {
-                            fixed
-                        } else {
-                            blink_level(self.down_blink, now)
-                        };
-                        let up = if fixed > 0.0 {
-                            fixed
-                        } else {
-                            blink_level(self.up_blink, now)
-                        };
-                        if dir_chip(ui, "下行", self.conn_sort == ConnSort::Down, theme::OK, down) {
-                            self.conn_sort = ConnSort::Down;
-                        }
-                        if dir_chip(ui, "上行", self.conn_sort == ConnSort::Up, theme::ACCENT, up) {
-                            self.conn_sort = ConnSort::Up;
-                        }
-                    });
                 });
             });
     }
@@ -1483,19 +1459,56 @@ impl Sentinel {
                 tcp.sort_by(busy);
                 udp.sort_by(busy);
 
-                // 标签与页签同一行：详情卡垂直空间金贵，能省一行是一行
+                // 一行装三样：连接标签、tcp/udp 切换按钮（点一下换一边）、右端的方向控件。
+                // 方向控件用 right_to_left 贴右缘——详情卡的内容宽度就等于 terminal 窗体的宽度，
+                // 所以它的右端和窗体的右边框是同一条竖线。
+                let mut flip_tab = false;
+                let mut set_sort: Option<ConnSort> = None;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("连接").size(11.5).color(theme::DIM));
                     ui.add_space(4.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    // 按钮保留原来单个页签的宽度：合并省下的那一格正好给方向控件
                     let half = (ui.available_width() - 6.0) / 2.0;
-                    if tab_button(ui, "tcp", tcp.len(), self.conn_tab == ConnTab::Tcp, half) {
-                        self.conn_tab = ConnTab::Tcp;
+                    let (name, n) = match self.conn_tab {
+                        ConnTab::Tcp => ("tcp", tcp.len()),
+                        ConnTab::Udp => ("udp", udp.len()),
+                    };
+                    if tab_button(ui, name, n, true, half) {
+                        flip_tab = true;
                     }
-                    if tab_button(ui, "udp", udp.len(), self.conn_tab == ConnTab::Udp, half) {
-                        self.conn_tab = ConnTab::Udp;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // 右端必须贴住边界：item_spacing 会在布局右缘留出同样的空隙，
+                        // 那会让方向控件比 terminal 窗体的右边框短一截（实测差 12.8px）。
+                        // 所以这里清零，间距用手动 add_space 给。
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let now = std::time::Instant::now();
+                        let fixed = self.blink_fixed;
+                        let down = if fixed > 0.0 {
+                            fixed
+                        } else {
+                            blink_level(self.down_blink, now)
+                        };
+                        let up = if fixed > 0.0 {
+                            fixed
+                        } else {
+                            blink_level(self.up_blink, now)
+                        };
+                        if dir_chip(ui, "下行", self.conn_sort == ConnSort::Down, theme::OK, down) {
+                            set_sort = Some(ConnSort::Down);
+                        }
+                        ui.add_space(8.0 * 1.6); // 原 item_spacing 的 1.6 倍
+                        if dir_chip(ui, "上行", self.conn_sort == ConnSort::Up, theme::ACCENT, up) {
+                            set_sort = Some(ConnSort::Up);
+                        }
+                    });
                 });
+                if flip_tab {
+                    self.conn_tab = next_tab(self.conn_tab);
+                }
+                if let Some(s) = set_sort {
+                    self.conn_sort = s;
+                }
                 ui.add_space(4.0);
 
                 let shown: &[&Conn] = if self.conn_tab == ConnTab::Tcp {
@@ -2145,7 +2158,16 @@ fn tab_button(ui: &mut Ui, name: &str, n: usize, active: bool, w: f32) -> bool {
         .fill(fill)
         .min_size(vec2(w, 18.0)),
     )
+    .on_hover_text("点击切换 tcp / udp")
     .clicked()
+}
+
+/// tcp / udp 合成一个按钮之后，点一下换一边。
+fn next_tab(t: ConnTab) -> ConnTab {
+    match t {
+        ConnTab::Tcp => ConnTab::Udp,
+        ConnTab::Udp => ConnTab::Tcp,
+    }
 }
 
 /// 一条连接的三段内容：本地端口、对端、状态。
@@ -2811,10 +2833,13 @@ mod tests {
         assert_eq!(ConnSort::default(), ConnSort::Down, "默认按下行排");
     }
 
-    /// 连接区默认看 tcp。
+    /// 连接区默认看 tcp；合并成一个按钮之后，点一下换一边。
     #[test]
-    fn conn_tab_defaults_to_tcp() {
+    fn conn_tab_defaults_to_tcp_and_toggles() {
         assert_eq!(ConnTab::default(), ConnTab::Tcp);
+        assert_eq!(next_tab(ConnTab::Tcp), ConnTab::Udp);
+        assert_eq!(next_tab(ConnTab::Udp), ConnTab::Tcp);
+        assert_eq!(next_tab(next_tab(ConnTab::Tcp)), ConnTab::Tcp, "两下要回到原处");
     }
 
     /// 总览波形取的是全机合计，不是某一个应用。
