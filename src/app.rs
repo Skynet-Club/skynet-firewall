@@ -41,6 +41,13 @@ const RATE_LINE_H: f32 = 26.0;
 /// 单位区固定宽度：B/s 与 MB/s 都占这么宽，换单位时数字不会被推走。
 const SLOT_UNIT: f32 = 30.0;
 
+/// 灯熄灭时的颜色：深灰。不亮的时候它就只是一个小圆点，不参与表达方向。
+const LAMP_OFF: Color32 = Color32::from_rgb(0x45, 0x45, 0x45);
+
+/// 方向灯的脉冲宽度（毫秒）。数据每秒来一次，所以节奏就是「一秒一滴」；
+/// 亮得短（约三分之一秒）才像二极管，亮满一秒就变成常亮指示灯了。
+const BLINK_MS: f32 = 380.0;
+
 // 连接终端的 Matrix 配色：黑底荧光绿。三档亮度区分「数据 / 端口 / 状态」，
 // 全用同一档会糊成一片，全是亮绿又刺眼。
 const MATRIX: Color32 = Color32::from_rgb(0x1a, 0xf0, 0x5a);
@@ -134,6 +141,12 @@ pub struct Sentinel {
     qa_hide_at: Option<std::time::Instant>,
     /// 标题栏左侧的应用图标。第一次画时解码，之后复用同一个纹理。
     icon_tex: Option<egui::TextureHandle>,
+    /// 上行灯 / 下行灯最近一次「看到数据」的时刻。None = 这段时间没动过。
+    up_blink: Option<std::time::Instant>,
+    down_blink: Option<std::time::Instant>,
+    /// QA：把灯钉在某个亮度上（FWMON_QA_BLINK=0.3~1），静态截图才能核对灯长什么样。
+    /// 0 = 正常行为，按真实数据闪。
+    blink_fixed: f32,
 }
 
 /// 用户点关闭时该怎么处理
@@ -297,6 +310,13 @@ impl Sentinel {
                     std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.0))
                 }),
             icon_tex: None,
+            up_blink: None,
+            down_blink: None,
+            blink_fixed: std::env::var("FWMON_QA_BLINK")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| (0.0..=1.0).contains(v) && *v > 0.0)
+                .unwrap_or(0.0),
         }
     }
 
@@ -332,6 +352,10 @@ impl Sentinel {
             // 测试里不读环境变量：同一份代码要跑出同样的行为
             qa_hide_at: None,
             icon_tex: None,
+            up_blink: None,
+            down_blink: None,
+            // 测试里不读环境变量：同一份代码要跑出同样的行为
+            blink_fixed: 0.0,
         }
     }
 
@@ -398,6 +422,7 @@ impl Sentinel {
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
+        self.expire_blink();
         self.try_reconnect();
         self.handle_keys(ui);
         self.title_bar(ui);
@@ -409,7 +434,13 @@ impl Sentinel {
             .show(ui, |ui| self.table(ui));
         // 放在最后：这层拖拽把手要盖在内容之上才收得到边缘的按下
         self.resize_edges(ui);
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // 灯在闪就按 60fps 重绘（不然脉冲会跳格），不闪时 4fps 足够，省电
+        let ms = if self.up_blink.is_some() || self.down_blink.is_some() {
+            16
+        } else {
+            250
+        };
+        ctx.request_repaint_after(Duration::from_millis(ms));
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
@@ -459,6 +490,7 @@ impl Sentinel {
         }
         if got {
             ctx.request_repaint();
+            self.update_blink();
         }
 
         self.sync_selection();
@@ -466,6 +498,52 @@ impl Sentinel {
             if !self.snap.apps.iter().any(|a| a.key == sel) && !self.waves.contains_key(&sel) {
                 self.selected = self.snap.apps.first().map(|a| a.key.clone());
             }
+        }
+    }
+
+    /// 有新快照时点亮对应的灯。看的是 **terminal 窗体里那几条记录**：
+    /// 选中应用、当前页签（tcp / udp）的连接。它们在动，灯才闪。
+    fn update_blink(&mut self) {
+        if !self.detail_open {
+            return; // 没开终端窗体，就没有「记录更新」这回事
+        }
+        let Some(app) = self
+            .selected
+            .as_ref()
+            .and_then(|k| self.snap.apps.iter().find(|a| &a.key == k))
+        else {
+            return;
+        };
+        let (mut up, mut down) = (0.0_f64, 0.0_f64);
+        for c in &app.conn_list {
+            let in_tab = match self.conn_tab {
+                ConnTab::Tcp => c.proto == "tcp",
+                ConnTab::Udp => c.proto != "tcp",
+            };
+            if !in_tab {
+                continue;
+            }
+            up += c.up_bps;
+            down += c.down_bps;
+        }
+        // 1 B/s 以下算「没动」：采样噪声不该让灯一直闪
+        let now = std::time::Instant::now();
+        if up >= 1.0 {
+            self.up_blink = Some(now);
+        }
+        if down >= 1.0 {
+            self.down_blink = Some(now);
+        }
+    }
+
+    /// 脉冲过完就清掉状态，否则刷新率会一直挂在 60fps。
+    fn expire_blink(&mut self) {
+        let now = std::time::Instant::now();
+        if blink_level(self.up_blink, now) <= 0.0 {
+            self.up_blink = None;
+        }
+        if blink_level(self.down_blink, now) <= 0.0 {
+            self.down_blink = None;
         }
     }
 
@@ -954,10 +1032,23 @@ impl Sentinel {
                         // 两组控件之间的间距：默认 8px 的基础上加 0.6 倍 → 12.8px
                         ui.spacing_mut().item_spacing.x = 8.0 * 1.6;
                         // 从右往左排：先加的贴最右
-                        if dir_chip(ui, "下行", self.conn_sort == ConnSort::Down, theme::OK) {
+                        let now = std::time::Instant::now();
+                        // QA 旋钮把灯钉在「正在闪」的亮度上，静态截图才能核对
+                        let fixed = self.blink_fixed;
+                        let down = if fixed > 0.0 {
+                            fixed
+                        } else {
+                            blink_level(self.down_blink, now)
+                        };
+                        let up = if fixed > 0.0 {
+                            fixed
+                        } else {
+                            blink_level(self.up_blink, now)
+                        };
+                        if dir_chip(ui, "下行", self.conn_sort == ConnSort::Down, theme::OK, down) {
                             self.conn_sort = ConnSort::Down;
                         }
-                        if dir_chip(ui, "上行", self.conn_sort == ConnSort::Up, theme::ACCENT) {
+                        if dir_chip(ui, "上行", self.conn_sort == ConnSort::Up, theme::ACCENT, up) {
                             self.conn_sort = ConnSort::Up;
                         }
                     });
@@ -1892,11 +1983,40 @@ fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
     resp.clicked()
 }
 
+/// 灯的脉冲强度：点亮那一刻是 1，之后按 LED 余电衰减，过完 BLINK_MS 归零。
+///
+/// 用指数衰减而不是线性：二极管断电后亮度是先快后慢掉的，
+/// 线性看起来像「有人在慢慢调光」，不像灯。
+fn blink_level(at: Option<std::time::Instant>, now: std::time::Instant) -> f32 {
+    let Some(t0) = at else { return 0.0 };
+    let ms = now.saturating_duration_since(t0).as_millis() as f32;
+    if ms >= BLINK_MS {
+        return 0.0;
+    }
+    (-4.0 * (ms / BLINK_MS)).exp()
+}
+
+/// 两个颜色按 t 混合（0 = 全 a，1 = 全 b）。
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// 灯泡颜色：**不亮就是深灰**，亮起来才是方向色（浅蓝 / 浅绿）。
+///
+/// 亮色往白提三成五：真实的二极管点亮时中心发白，但还会留着本来的色相——
+/// 提太多两盏灯就白成一片、分不出谁在闪；不提又暗得像没通电。
+fn lamp_color(dir: Color32, blink: f32) -> Color32 {
+    let lit = mix_color(dir, Color32::WHITE, 0.35);
+    mix_color(LAMP_OFF, lit, blink.clamp(0.0, 1.0))
+}
+
 /// 底栏的方向指示：一个小灯 + 文字，纯文字可点，没有按钮的框和底色。
 ///
 /// 灯：当前终端按哪个方向排就亮绿，另一个是深灰。
 /// 文字：当前方向满亮，另一个淡一档。
-fn dir_chip(ui: &mut Ui, label: &str, selected: bool, color: Color32) -> bool {
+fn dir_chip(ui: &mut Ui, label: &str, selected: bool, color: Color32, blink: f32) -> bool {
     let font = FontId::proportional(10.5);
     // 先量文字宽度：控件按「灯 + 文字」的实际宽度分配，
     // 文字右端才能真的贴住控件右边界（写死宽度的话右边会留一截空白，
@@ -1909,14 +2029,18 @@ fn dir_chip(ui: &mut Ui, label: &str, selected: bool, color: Color32) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(tw + 13.0, 16.0), Sense::click());
     let p = ui.painter();
     let cy = rect.center().y;
-    // 灯只表示「当前按哪个方向排」：选中的亮绿，另一个是深灰。
-    // 不再跟流量走——灯是用来指路的，不是用来看数据有没有动的。
-    let lamp = if selected {
-        theme::OK
-    } else {
-        Color32::from_rgb(0x55, 0x55, 0x55)
-    };
-    p.circle_filled(pos2(rect.left() + 3.0, cy), 2.6, lamp);
+    // 灯只表达「这个方向有没有在动」：
+    //   熄灭（深灰）= 没数据；亮起（浅蓝 / 浅绿）= 刚有数据，闪一下再灭。
+    // 「当前按哪个方向排」由文字亮度表达（选中满亮、未选压暗），不占灯。
+    let lamp = lamp_color(color, blink);
+    let c = pos2(rect.left() + 4.0, cy);
+    if blink > 0.02 {
+        // 光晕：两层——外圈散、内圈紧。单层要么像描边、要么糊成一块。
+        p.circle_filled(c, 2.6 + 3.2 * blink, color.gamma_multiply(0.14 * blink));
+        p.circle_filled(c, 2.6 + 1.9 * blink, color.gamma_multiply(0.28 * blink));
+    }
+    // 点亮时整颗都涨一点：二极管亮起来是「整颗发光」，不只是换个颜色
+    p.circle_filled(c, 2.6 + 1.3 * blink, lamp);
     // 文字右对齐到控件右边
     let fg = if selected || resp.hovered() {
         color
@@ -2375,6 +2499,81 @@ mod tests {
         // 托盘菜单点了退出
         app.quitting = true;
         assert_eq!(app.close_action(), CloseAction::Exit, "主动退出时不能拦");
+    }
+
+    /// 灯的脉冲：点亮瞬间最亮，之后指数衰减，过完 BLINK_MS 必须归零。
+    /// 不归零的话灯会常亮，而且刷新率会一直挂在 60fps。
+    #[test]
+    fn blink_decays_like_an_led_pulse() {
+        let now = std::time::Instant::now();
+        assert_eq!(blink_level(None, now), 0.0, "没动过就完全不亮");
+        assert_eq!(blink_level(Some(now), now), 1.0, "点亮那一刻是满亮");
+
+        let half = now - std::time::Duration::from_millis((BLINK_MS / 2.0) as u64);
+        let v = blink_level(Some(half), now);
+        assert!(v > 0.1 && v < 0.35, "半程应衰减到一成多，实际 {v}");
+
+        let done = now - std::time::Duration::from_millis(BLINK_MS as u64);
+        assert_eq!(blink_level(Some(done), now), 0.0, "脉冲过完必须归零");
+        // 时钟回拨（未来时刻）不能算出负值或大于 1
+        let future = now + std::time::Duration::from_millis(10);
+        assert!((0.0..=1.0).contains(&blink_level(Some(future), now)));
+    }
+
+    /// 灯不亮时必须是深灰（熄灭），亮起时才是方向色（浅蓝 / 浅绿）。
+    #[test]
+    fn lamp_is_dark_when_off_and_direction_colored_when_lit() {
+        // 熄灭：两盏都一个样，不表达方向
+        assert_eq!(lamp_color(theme::ACCENT, 0.0), LAMP_OFF);
+        assert_eq!(lamp_color(theme::OK, 0.0), LAMP_OFF);
+        assert!(LAMP_OFF.r() < 0x60, "熄灭要够暗：{LAMP_OFF:?}");
+
+        // 亮起：上行仍偏蓝、下行仍偏绿，而且比熄灭亮得多
+        let blue = lamp_color(theme::ACCENT, 1.0);
+        let green = lamp_color(theme::OK, 1.0);
+        assert!(blue.b() > blue.r() && blue.b() > blue.g(), "上行是浅蓝：{blue:?}");
+        assert!(green.g() > green.r() && green.g() > green.b(), "下行是浅绿：{green:?}");
+        let lum = |c: Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
+        assert!(lum(blue) > lum(LAMP_OFF) * 2, "亮起要明显更亮：{blue:?} vs {LAMP_OFF:?}");
+
+        // 中间档要在「熄灭」与「亮起」之间单调过渡，不能跳
+        let mid = lamp_color(theme::ACCENT, 0.5);
+        assert!(mid.r() > LAMP_OFF.r() && mid.r() < blue.r(), "{mid:?}");
+    }
+
+    /// 灯跟着 terminal 窗体里的记录走：那个方向真有字节才闪；
+    /// 页签切走或详情卡关掉（没有窗体）都不该闪。
+    #[test]
+    fn blink_follows_terminal_rows() {
+        let mut snap = snapshot(false);
+        snap.apps[0].conn_list = vec![Conn {
+            proto: "tcp".into(),
+            local_port: 51000,
+            peer: "20.205.243.168:443".into(),
+            state: "ESTAB".into(),
+            down_bps: 900.0,
+            ..Default::default()
+        }];
+
+        let mut s = Sentinel::for_test(snap.clone());
+        s.selected = Some("k1".into());
+        s.detail_open = true;
+        s.update_blink();
+        assert!(s.down_blink.is_some(), "有下行数据 → 下行灯要闪");
+        assert!(s.up_blink.is_none(), "上行没动 → 不该跟着闪");
+
+        let mut s2 = Sentinel::for_test(snap.clone());
+        s2.selected = Some("k1".into());
+        s2.detail_open = true;
+        s2.conn_tab = ConnTab::Udp; // 那条记录是 tcp，不在当前窗体里
+        s2.update_blink();
+        assert!(s2.down_blink.is_none(), "窗体里没有这条记录，灯不该闪");
+
+        let mut s3 = Sentinel::for_test(snap);
+        s3.selected = Some("k1".into());
+        s3.detail_open = false;
+        s3.update_blink();
+        assert!(s3.down_blink.is_none() && s3.up_blink.is_none(), "没有窗体就没有记录更新");
     }
 
     /// 顶栏包数短格式

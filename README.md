@@ -113,6 +113,7 @@ QA 旋钮（截图核对用，不设就是正常行为）：
 
     FWMON_ELEVATE=1 fwmon      # 启动就直接 pkexec 起 root 采集器
     FWMON_SELECT=curl fwmon    # 启动就选中名为 curl 的应用
+    FWMON_QA_BLINK=1 fwmon     # 把方向灯钉在「正在亮」的亮度上（闪是动态的，静态截图核不了）
     env -u WAYLAND_DISPLAY fwmon   # 强制 X11 窗口（Wayland 下截图工具看不到原生窗口）
 
 ## 数据准不准
