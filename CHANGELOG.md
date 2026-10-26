@@ -1,5 +1,21 @@
 # 更新日志
 
+## 1.0.40
+
+修 1.0.39 端到端首验暴露的一个真错，并补上第一手证据。
+
+- **修：DNS 归因取「被查的那个名字」，不取回答段的 owner**。CDN 站点的回答是一串 CNAME，
+  A 记录的 owner 在链末端——实测 `slardar-bd.feishu.cn` 会显示成
+  `slardar-bd.feishu.cn.queniukw.com`，对人毫无帮助。现在统一挂问题段的 QNAME
+- 端到端首验（root 采集器，真实 curl 三个站点）：快照里出现 7 个域名，例如
+  `api.deepseek.com ← hermes`、`slardar-bd.feishu.cn ← feishu`、`club.skynet.club ← hermes`；
+  非 root 时底栏如实写「抓包 socket 建不起来…界面显示 IP」，域名 0 条
+- 测试 52 → 53：新增「真实 CNAME 链响应必须报被查的名字」。反证过：退回旧逻辑，
+  `left: "…queniukw.com"` / `right: "slardar-bd.feishu.cn"`
+
+已知待办（不在这一版）：界面被强杀（没发 Quit）时，helper 不会自己退出——实测 `sleep | pkexec helper`
+70 秒仍在采样。正常关闭与托盘退出都发 Quit，不受影响。
+
 ## 1.0.39
 
 P0：界面上不再只有裸 IP，能看出「在跟谁说话」。

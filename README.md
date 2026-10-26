@@ -30,7 +30,7 @@
 | 厂商 | 常见应用映射表 → `dpkg -S` 反查包 → 安装形态兜底（snap / flatpak / /opt / 本地） |
 | 用户 | 连接的 socket uid → `/etc/passwd`；非当前用户带黄点 |
 | 端口 | `ss` 里的 LISTEN 端口 |
-| 域名 | TLS ClientHello 里的 SNI，或 DNS 响应里的 A/AAAA（都要 root 抓包） |
+| 域名 | TLS ClientHello 的 SNI，或 DNS 响应里**被查的那个名字**（不是 CDN 链末端）；都要 root 抓包 |
 | 上行/下行 | `ss -tanie` 的 `bytes_acked` / `bytes_received`，两次采样差分 |
 | 带宽 | 上下行之和 |
 | 波形 | 每应用 60 个采样点（一秒一个），手绘折线 |
@@ -153,8 +153,8 @@ QA 旋钮（截图核对用，不设就是正常行为）：
 - 加规则后探测进程 8 次全 fail，删规则后 5 次全 ok，进程迁回、cgroup 目录清空
 - 界面里阻断 curl：既有连接被掐断（3 秒内从 1 MB/s 降到 56 字节重传探测），
   应用留在列表里可解除，解除后新连接 HTTP 200
-- `cargo test` 52 项：解析、厂商归类、cgroup 命名、nft 脚本只 drop 自己那一条、
+- `cargo test` 53 项：解析、厂商归类、cgroup 命名、nft 脚本只 drop 自己那一条、
   高危端口清单不含 SSH、计数器 JSON 解析（用 nft 的真实输出结构）、
   点开关的完整点击路径、回车与点击同源、定宽列不重叠、
   中英文列宽按字宽算、带宽排序冻结、键盘跟随可见顺序、高危开关跨重启、
-  域名归因（真实 DNS 响应与真实 ClientHello 作夹具）
+  域名归因（真实 DNS 响应、CNAME 链、真实 ClientHello 作夹具）

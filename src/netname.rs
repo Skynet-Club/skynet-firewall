@@ -182,9 +182,11 @@ fn l4_ports(proto: u8, l4: &[u8]) -> Option<(u16, u16, &[u8])> {
     }
 }
 
-/// DNS 报文里所有 A / AAAA 记录：（IP, owner 名）。
+/// DNS 报文里所有 A / AAAA 记录：（IP, 用户查的那个名字）。
 ///
-/// 只解析回答段，只认标准查询的响应（QR=1）——查询报文里本来就没有 IP。
+/// 名字取**问题段的 QNAME**，不取回答段的 owner：CDN 站点的回答是一串 CNAME，
+/// A 记录的 owner 会是链末端（实测 `slardar-bd.feishu.cn` → … → `…queniukw.com`），
+/// 那个名字对「在跟谁说话」毫无帮助。
 pub fn dns_names(pkt: &[u8]) -> Vec<(IpAddr, String)> {
     let mut out = Vec::new();
     if pkt.len() < 12 {
@@ -197,15 +199,19 @@ pub fn dns_names(pkt: &[u8]) -> Vec<(IpAddr, String)> {
     let an = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
 
     let mut pos = 12usize;
-    for _ in 0..qd {
-        let Some((_, next)) = read_name(pkt, pos) else { return out };
+    let mut qname = String::new();
+    for qi in 0..qd {
+        let Some((name, next)) = read_name(pkt, pos) else { return out };
+        if qi == 0 {
+            qname = name;
+        }
         pos = next + 4;
         if pos > pkt.len() {
             return out;
         }
     }
     for _ in 0..an {
-        let Some((name, next)) = read_name(pkt, pos) else { return out };
+        let Some((owner, next)) = read_name(pkt, pos) else { return out };
         pos = next;
         if pos + 10 > pkt.len() {
             return out;
@@ -216,15 +222,17 @@ pub fn dns_names(pkt: &[u8]) -> Vec<(IpAddr, String)> {
         if pos + rdlen > pkt.len() {
             return out;
         }
+        // 没有问题时（极少）退回 owner，至少比空着有信息
+        let label = if qname.is_empty() { owner } else { qname.clone() };
         match rtype {
             1 if rdlen == 4 => out.push((
                 IpAddr::V4(Ipv4Addr::new(pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3])),
-                name,
+                label,
             )),
             28 if rdlen == 16 => {
                 let mut b = [0u8; 16];
                 b.copy_from_slice(&pkt[pos..pos + 16]);
-                out.push((IpAddr::V6(Ipv6Addr::from(b)), name));
+                out.push((IpAddr::V6(Ipv6Addr::from(b)), label));
             }
             _ => {}
         }
@@ -472,6 +480,26 @@ mod tests {
         assert_eq!(got.len(), 1, "一条 A 记录：{got:?}");
         assert_eq!(got[0].0, IpAddr::V4(Ipv4Addr::new(20, 205, 243, 168)));
         assert_eq!(got[0].1, "api.github.com", "名字靠压缩指针 c00c 指回问题段");
+    }
+
+    /// 真实 CNAME 链响应：`slardar-bd.feishu.cn` → bytedns1.com → cdngslb.com → queniukw.com，
+    /// 17 条 A 记录的 owner 全是链末端的 CDN 名。人要的是「feishu」，不是 CDN 名。
+    #[test]
+    fn cname_chain_reports_the_name_that_was_asked_for() {
+        let pkt = hex(include_str!("testdata/dns_cname_feishu.hex"));
+        let got = dns_names(&pkt);
+        assert!(got.len() >= 10, "这是 17 条 A 记录的真实响应，只解出 {} 条", got.len());
+        let names: std::collections::HashSet<&str> = got.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(
+            names.len(),
+            1,
+            "所有 IP 都该挂同一个（被查的）名字，实际有：{names:?}"
+        );
+        assert_eq!(names.into_iter().next(), Some("slardar-bd.feishu.cn"));
+        assert!(
+            got.iter().all(|(_, n)| !n.contains("queniukw")),
+            "不把 CDN 名给用户看"
+        );
     }
 
     #[test]
