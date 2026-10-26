@@ -1385,24 +1385,29 @@ impl Sentinel {
                 kv(ui, "累计上行", &human_bytes(app.total_up));
                 kv(ui, "累计下行", &human_bytes(app.total_down));
 
-                ui.add_space(8.0);
-                // 两个操作并排：拦截（可逆）、关闭进程（不可逆，要点两次）
-                let half = (ui.available_width() - 6.0) / 2.0;
+                ui.add_space(10.0);
+                // 两个动作并排：拦截（可逆）/ 解除，关闭进程（不可逆，要点两次）。
+                // 图标手画，不引 SVG 管线：只有三个形状，为它加 resvg 会把二进制抬大一截。
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (label, fill) = if app.blocked {
-                        ("解除拦截", theme::FIELD)
-                    } else {
-                        ("拦截", theme::DANGER.gamma_multiply(0.45))
-                    };
-                    if ui
-                        .add(
-                            Button::new(RichText::new(label).size(12.0))
-                                .fill(fill)
-                                .min_size(vec2(half, 28.0)),
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (label, icon, fg, fill, hint) = if app.blocked {
+                        (
+                            "解除拦截",
+                            ActionIcon::Check,
+                            theme::DIM,
+                            theme::FIELD,
+                            "解除拦截，恢复这个应用的网络",
                         )
-                        .clicked()
-                    {
+                    } else {
+                        (
+                            "拦截",
+                            ActionIcon::Ban,
+                            theme::DANGER,
+                            theme::DANGER.gamma_multiply(0.16),
+                            "断掉这个应用的全部出站流量（可解除）",
+                        )
+                    };
+                    if action_button(ui, icon, label, fg, fill, hint) {
                         block_req = true;
                     }
 
@@ -1413,24 +1418,19 @@ impl Sentinel {
                         .as_ref()
                         .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
                         .unwrap_or(false);
-                    let (ktext, kfill, kfg) = if confirming {
-                        ("确认关闭", theme::DANGER.gamma_multiply(0.75), theme::TEXT)
+                    let (ktext, kfg, kfill) = if confirming {
+                        ("确认关闭", theme::TEXT, theme::DANGER.gamma_multiply(0.55))
                     } else {
-                        (
-                            "关闭进程",
-                            Color32::from_rgb(0x38, 0x28, 0x28),
-                            theme::DANGER,
-                        )
+                        ("关闭进程", theme::WARN, theme::WARN.gamma_multiply(0.14))
                     };
-                    if ui
-                        .add(
-                            Button::new(RichText::new(ktext).size(12.0).color(kfg))
-                                .fill(kfill)
-                                .min_size(vec2(half, 28.0)),
-                        )
-                        .on_hover_text("向该应用的进程发送 SIGTERM，不可撤销")
-                        .clicked()
-                    {
+                    if action_button(
+                        ui,
+                        ActionIcon::Power,
+                        ktext,
+                        kfg,
+                        kfill,
+                        "向该应用的进程发送 SIGTERM，不可撤销",
+                    ) {
                         kill_req = true;
                     }
                 });
@@ -1953,6 +1953,103 @@ fn kill_step(armed: Option<&(String, std::time::Instant)>, key: &str, now: std::
         Some((k, until)) if k == key && *until > now => KillStep::Fire,
         _ => KillStep::Arm(now + std::time::Duration::from_secs(3)),
     }
+}
+
+/// 详情卡里的动作图标。
+#[derive(Clone, Copy, PartialEq)]
+enum ActionIcon {
+    /// 禁止符：圈 + 斜杠。表达「切断」。
+    Ban,
+    /// 圈 + 勾：表达「恢复 / 解除」。
+    Check,
+    /// 电源符：上方留缺口的圆弧 + 一根竖线。表达「关掉」。
+    Power,
+}
+
+/// 圆弧上均匀取点（egui 没有现成的 arc，`Shape::line` 拼折线即可）。
+fn arc_points(center: Pos2, radius: f32, start_deg: f32, end_deg: f32, steps: usize) -> Vec<Pos2> {
+    (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = (start_deg + (end_deg - start_deg) * t).to_radians();
+            pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect()
+}
+
+/// 画一个动作图标。线宽 1.5、端点圆头（`Shape::line` 自带），与窗口按钮同一支笔。
+fn paint_action_icon(p: &egui::Painter, r: Rect, icon: ActionIcon, color: Color32) {
+    let c = r.center();
+    let stroke = Stroke::new(1.5, color);
+    match icon {
+        ActionIcon::Ban => {
+            p.circle_stroke(c, 6.0, stroke);
+            // 斜杠穿过整圈：禁止符的惯例是斜穿，不是斜撑在里面
+            let d = 6.0 * std::f32::consts::FRAC_1_SQRT_2;
+            p.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], stroke);
+        }
+        ActionIcon::Check => {
+            p.circle_stroke(c, 6.0, stroke);
+            p.line_segment([pos2(c.x - 2.8, c.y + 0.1), pos2(c.x - 0.7, c.y + 2.2)], stroke);
+            p.line_segment([pos2(c.x - 0.7, c.y + 2.2), pos2(c.x + 3.0, c.y - 2.3)], stroke);
+        }
+        ActionIcon::Power => {
+            // -60° → 240°（递增，经底部绕行）：缺口留在正上方，竖线从缺口穿进去。
+            // 写成 300°→240° 递减会绕过顶部，缺口跑到下面，看着像下巴而不是电源键。
+            p.add(egui::Shape::line(
+                arc_points(c, 6.0, -60.0, 240.0, 24),
+                stroke,
+            ));
+            p.line_segment([pos2(c.x, c.y - 8.5), pos2(c.x, c.y - 1.5)], stroke);
+        }
+    }
+}
+
+/// 详情卡里的动作按钮：左侧图标 + 文字，高 30，宽度按内容自适应。
+///
+/// 不用 `Button` 是因为要把图标和文字当成一组固定间距排版：`Button` 的图文混排
+/// 会各自加 padding，两个按钮的图标位置对不齐。
+fn action_button(
+    ui: &mut Ui,
+    icon: ActionIcon,
+    label: &str,
+    fg: Color32,
+    fill: Color32,
+    hint: &str,
+) -> bool {
+    let font = FontId::proportional(11.5);
+    let tw = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), fg)
+        .size()
+        .x;
+    const PAD: f32 = 11.0;
+    const ICON: f32 = 14.0;
+    const GAP: f32 = 7.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(PAD + ICON + GAP + tw + PAD, 30.0), Sense::click());
+    let bg = if resp.hovered() {
+        mix_color(fill, Color32::WHITE, 0.07)
+    } else {
+        fill
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(4), bg);
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + PAD + ICON * 0.5, rect.center().y),
+        vec2(ICON, ICON),
+    );
+    paint_action_icon(p, icon_rect, icon, fg);
+    p.text(
+        pos2(rect.left() + PAD + ICON + GAP, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(hint).clicked()
 }
 
 /// 标题栏右侧的窗口按钮。手绘，不依赖字体。
@@ -2596,6 +2693,25 @@ mod tests {
         s3.detail_open = false;
         s3.update_blink();
         assert!(s3.down_blink.is_none() && s3.up_blink.is_none(), "没有窗体就没有记录更新");
+    }
+
+    /// 电源符的弧：两端都在上半平面，且真的绕过底部——缺口朝上，竖线才像插进开关。
+    #[test]
+    fn power_arc_leaves_the_gap_on_top() {
+        let pts = arc_points(pos2(0.0, 0.0), 6.0, -60.0, 240.0, 24);
+        assert_eq!(pts.len(), 25);
+        let first = pts.first().unwrap();
+        let last = pts.last().unwrap();
+        assert!(first.y < -4.0 && first.x > 2.0, "起点在右上：{first:?}");
+        assert!(last.y < -4.0 && last.x < -2.0, "终点在左上：{last:?}");
+        assert!(
+            pts.iter().any(|p| p.y > 5.0),
+            "弧必须绕过下半圈，否则缺口跑到下面去了"
+        );
+        // 每个点都要落在圆上（6px 半径）
+        for p in &pts {
+            assert!((p.x * p.x + p.y * p.y - 36.0).abs() < 0.6, "{p:?} 不在圆上");
+        }
     }
 
     /// 顶栏包数短格式
