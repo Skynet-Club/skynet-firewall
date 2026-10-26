@@ -8,9 +8,11 @@
 //! 3. UDP 没有内核字节记账，只显示连接、速率记 0——这一点在界面上写明，不假装有数。
 
 use crate::model::{AppNet, Conn, Snapshot, now_unix};
+use crate::netname::NameCache;
 use crate::vendor::VendorCache;
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// 明细留全（阻断时要逐条断既有连接），界面只显示前 30 条。
@@ -225,6 +227,9 @@ pub struct Sampler {
     /// 上一轮见过的应用。被阻断的应用连接被掐断后会从连接表里消失，
     /// 必须靠这份缓存把它留在列表里，否则用户点完阻断就再也找不到它、也没法解除。
     seen: HashMap<String, AppNet>,
+    /// IP → 域名。由抓包线程填、采样线程读，两边共用一个 Arc<Mutex<_>>。
+    /// None = 没起抓包（非 root），域名留空。
+    names: Option<Arc<Mutex<NameCache>>>,
 }
 
 impl Default for Sampler {
@@ -244,7 +249,28 @@ impl Sampler {
             users: load_users(),
             totals: HashMap::new(),
             seen: HashMap::new(),
+            names: None,
         }
+    }
+
+    /// 把抓包线程的域名缓存接进来。没有就保持 None（界面显示 IP）。
+    pub fn attach_names(&mut self, names: Arc<Mutex<NameCache>>) {
+        self.names = Some(names);
+    }
+
+    /// 这条连接对端的域名；没有就是空串。
+    fn domain_of(&self, peer: &str) -> String {
+        let Some(cache) = self.names.as_ref() else {
+            return String::new();
+        };
+        let Ok(ip) = peer.parse::<std::net::IpAddr>() else {
+            return String::new();
+        };
+        cache
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&ip).map(|s| s.to_string()))
+            .unwrap_or_default()
     }
 
     pub fn set_blocked(&mut self, key: &str, on: bool) {
@@ -368,6 +394,15 @@ impl Sampler {
             });
 
             let (up, down) = rates.get(&c.ino).copied().unwrap_or((0.0, 0.0));
+            // 域名归因：IP → 名字。拿不到就是空串，界面显示 IP。
+            let peer_text = c.peer();
+            let domain = self.domain_of(&c.raddr);
+            if !domain.is_empty()
+                && entry.domains.len() < 8
+                && !entry.domains.iter().any(|d| d == &domain)
+            {
+                entry.domains.push(domain.clone());
+            }
             // 本轮新增字节：首见的连接按当前累计值起算，之后按差分累加。
             let (du, dd) = match self.prev.get(&c.ino) {
                 Some((ps, pr)) => (c.sent.saturating_sub(*ps), c.recv.saturating_sub(*pr)),
@@ -388,13 +423,14 @@ impl Sampler {
                 entry.conn_list.push(Conn {
                     proto: c.proto.to_string(),
                     local_port: c.lport,
-                    peer: c.peer(),
+                    peer: peer_text.clone(),
                     state: c.state.clone(),
                     listen: c.listen(),
                     up_bps: up,
                     down_bps: down,
                     sent: c.sent,
                     recv: c.recv,
+                    domain: domain.clone(),
                 });
             }
         }

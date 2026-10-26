@@ -35,13 +35,27 @@ pub mod linux {
     pub struct LinuxBackend {
         sampler: Sampler,
         guard: Guard,
+        /// 抓包没起来的原因（域名识别要 CAP_NET_RAW）。第一次快照带给界面，之后不再重复。
+        capture_note: Option<String>,
     }
 
     impl LinuxBackend {
         pub fn new() -> Self {
+            let names =
+                std::sync::Arc::new(std::sync::Mutex::new(crate::netname::NameCache::default()));
+            let mut sampler = Sampler::new();
+            // 域名归因靠抓包，只有 root 做得到。失败不影响采集与拦截，只是界面上少一列名字。
+            let capture_note = match crate::netname::spawn(names.clone()) {
+                Ok(()) => {
+                    sampler.attach_names(names);
+                    None
+                }
+                Err(e) => Some(format!("{e}；界面显示 IP，不显示域名")),
+            };
             Self {
-                sampler: Sampler::new(),
+                sampler,
                 guard: Guard::new(),
+                capture_note,
             }
         }
     }
@@ -115,6 +129,10 @@ pub mod linux {
             let (pkts, bytes) = self.guard.read_counters();
             snap.blocked_pkts = pkts;
             snap.blocked_bytes = bytes;
+            // 抓包没起来就如实说一次（只在第一帧），别让用户以为域名识别在跑
+            if let Some(n) = self.capture_note.take() {
+                snap.notice = Some(n);
+            }
             snap
         }
 

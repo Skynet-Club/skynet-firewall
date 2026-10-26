@@ -1108,12 +1108,17 @@ impl Sentinel {
                     // 列宽必然截断（长应用名、长厂商、路径），悬停给出完整信息，
                     // 不然那些省略号后面是什么就永远看不到
                     row_resp.on_hover_text(format!(
-                        "{}\n{}\n{}\n{} 个进程 · {} 条连接",
+                        "{}\n{}\n{}\n{} 个进程 · {} 条连接{}",
                         app.name,
                         app.vendor,
                         short_exe(&app.exe),
                         app.pids.len(),
-                        app.conns
+                        app.conns,
+                        if app.domains.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n域名：{}", app.domains.join("、"))
+                        }
                     ));
                     if was_clicked {
                         clicked_row = Some(app.key.clone());
@@ -1267,6 +1272,22 @@ impl Sentinel {
                 kv(ui, "进程", &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)));
                 kv(ui, "连接", &format!("{} 条", app.conns));
                 kv(ui, "监听端口", &ports_detail(&app.listen_ports));
+                if !app.domains.is_empty() {
+                    // 跟端口一个口径：前三个列出，多了给计数，别撑爆一行
+                    let head = app
+                        .domains
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let shown = if app.domains.len() > 3 {
+                        format!("{head} 等 {} 个", app.domains.len())
+                    } else {
+                        head
+                    };
+                    kv(ui, "域名", &shown);
+                }
                 let risky: Vec<String> = app
                     .listen_ports
                     .iter()
@@ -2001,7 +2022,13 @@ fn conn_parts(c: &Conn) -> (String, String, String) {
     };
     // 对端收窄到 16 字符：腾出的宽度给行尾那一列速率，
     // 否则终端里只有端口和状态，切换方向时用户看不出任何区别。
-    let peer = peer_text(&c.peer, 16);
+    // 域名拿到了就显示域名：对人和 agent 来说，IP:443 都不是「在跟谁说话」。
+    // 本地端口在最左边那一列已经有了，这里只放名字。
+    let peer = if c.domain.is_empty() {
+        peer_text(&c.peer, 16)
+    } else {
+        peer_text(&c.domain, 16)
+    };
     // 状态压到 3 字符（EST/CLO/SYN/LIS/UNC）：腾出的宽度给两个方向的速率，
     // 一列一列切的话，空闲连接两个方向都是 0，切换等于没变化。
     let state: String = short_state(&c.state).chars().take(3).collect();
@@ -2235,6 +2262,35 @@ mod tests {
         assert_eq!(sb, "CLO"); // 压到 3 列，给两个方向的速率腾位置
         assert!(peer_a.is_ascii() && peer_b.is_ascii());
         assert!(sa.is_ascii() && sb.is_ascii());
+    }
+
+    /// 有域名就对端列显示域名，没有才显示 IP；两者都受 16 列限制。
+    /// 这一条是「IP:443 对人和 agent 都没意义」的落地检查。
+    #[test]
+    fn conn_row_prefers_domain_over_ip() {
+        let mut c = Conn {
+            proto: "tcp".into(),
+            local_port: 51000,
+            peer: "20.205.243.168:443".into(),
+            state: "ESTAB".into(),
+            domain: "api.github.com".into(),
+            ..Default::default()
+        };
+        let (port, peer, state) = conn_parts(&c);
+        assert_eq!(port, "51000");
+        assert_eq!(peer, "api.github.com", "有域名就不该再显示 IP");
+        assert_eq!(state, "EST");
+
+        // 域名很长时按同一套 ASCII 规则截断
+        c.domain = "a-very-long-subdomain.some-cdn-provider.example.com".into();
+        let (_, peer, _) = conn_parts(&c);
+        assert!(peer.chars().count() <= 16, "{peer}");
+        assert!(peer.ends_with("..") && peer.is_ascii(), "{peer}");
+
+        // 没有域名就退回 IP:端口（18 字符 → 截到 16 并加 ..）
+        c.domain.clear();
+        let (_, peer, _) = conn_parts(&c);
+        assert_eq!(peer, "20.205.243.168..");
     }
 
     /// 回归：QA 旋钮不能长期劫持选中项。

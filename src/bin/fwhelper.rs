@@ -230,7 +230,11 @@ fn main() {
 
         let mut snap = be.snapshot(my_uid);
         snap.ts = now_unix();
-        snap.notice = notice.take();
+        // 命令的结果优先；没有命令结果时保留采集端自己的提示
+        //（比如域名识别没起来），否则那条提示会被这里覆盖成空。
+        if let Some(n) = notice.take() {
+            snap.notice = Some(n);
+        }
         if serde_json::to_writer(&mut out, &snap).is_err() {
             break;
         }

@@ -8,6 +8,7 @@
 pub mod app;
 pub mod guard;
 pub mod model;
+pub mod netname;
 pub mod platform;
 pub mod sample;
 pub mod theme;

@@ -18,6 +18,10 @@ pub struct Conn {
     pub sent: u64,
     #[serde(default)]
     pub recv: u64,
+    /// 对端的域名（TLS SNI 或 DNS 答案）。抓不到就是空串——界面照实显示 IP，
+    /// 不拿 PTR 反查出来的路人名字冒充。
+    #[serde(default)]
+    pub domain: String,
 }
 
 /// 一个应用（按可执行文件 + 用户归并，多进程算同一个应用）。
@@ -40,6 +44,9 @@ pub struct AppNet {
     pub total_up: u64,
     pub total_down: u64,
     pub blocked: bool,
+    /// 这个应用正在跟哪些域名说话（去重，最多 8 个；抓不到就是空）。
+    #[serde(default)]
+    pub domains: Vec<String>,
     /// 详情面板用，最多前 30 条。
     pub conn_list: Vec<Conn>,
 }
