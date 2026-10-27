@@ -1,5 +1,30 @@
 # 更新日志
 
+## 1.0.51
+
+代码审查 + 修复（没有新功能）。
+
+修掉一个会静默丢数据的真问题：
+
+- **连接事件源静默失效**。bpftrace 挂了（崩了/被 kill）之后 `take()` 只会安静返回空，
+  界面上的「新建连接」跟着消失——看起来像「这个应用没在连东西」，其实是探针没了。
+  现在 stdout 关闭会置 dead 标志，后端发现就重起一次；再失败彻底退回 ss 口径并在界面上说明。
+  实测：kill 掉 bpftrace，6 秒内自动重起（1628105 → 1628314）。
+
+顺手清掉的三处：
+
+- helper 的 `prev_totals` 只增不减（应用退出后留死 key）→ 超过 64 个时按存活集合清理
+- `platform` 里 `events_note` 的初值永远读不到（编译告警）
+- `vendor` 的一个 else-if 分支与 else 给同一答案（clippy identical-blocks）；`writeln!(f, "")`；
+  fwmon 合计行的空字符串字面量
+
+审查结论：生产代码无 `unwrap`/`expect`；无 1.0.47 图标功能的残留；77 项测试全绿。
+启动测试：服务 active，fwmon + helper + bpftrace 各 1，5 分钟日志 0 错误，
+账本持续写入（最新一分钟 897 次 connect 事件）。
+
+还剩 13 条 clippy 风格建议（`sort_by_key`、`too many arguments`、`vec!` 等）留在老代码里，
+**故意不动**：不影响正确性，重构只会制造无谓 diff。
+
 ## 1.0.50
 
 连接事件源（eBPF）：补上「每秒扫一次 /proc」看不见的连接。

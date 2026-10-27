@@ -114,7 +114,12 @@ fn ledger_cli() -> Option<i32> {
                 pad_l(&human(up + down), 11)
             );
         }
-        println!("{}  {}  {}  {}", pad("合计", 24), "", "", pad_l(&human(total), 11));
+        println!(
+            "{}  {}{}",
+            pad("合计", 24),
+            " ".repeat(21),
+            pad_l(&human(total), 11)
+        );
         return Some(0);
     }
 

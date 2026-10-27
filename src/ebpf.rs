@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// bpftrace 程序：按 pid 数 connect，每秒打印并清空。
@@ -42,6 +43,12 @@ pub fn parse_count_line(line: &str) -> Option<(i32, u64)> {
 pub struct ConnEvents {
     per_pid: Arc<Mutex<HashMap<i32, u64>>>,
     note: Arc<Mutex<Option<String>>>,
+    /// bpftrace 的 stdout 关了（它挂了/被杀了）。
+    ///
+    /// 必须显式记这个状态：事件源一死，`take()` 只会安静地返回空，
+    /// 界面上的「新建连接」跟着消失——看起来像"这个应用没在连东西"，
+    /// 其实是探针没了。上层靠它决定重起还是如实提示。
+    dead: Arc<AtomicBool>,
     child: Child,
 }
 
@@ -59,9 +66,11 @@ impl ConnEvents {
 
         let per_pid = Arc::new(Mutex::new(HashMap::<i32, u64>::new()));
         let note = Arc::new(Mutex::new(None::<String>));
+        let dead = Arc::new(AtomicBool::new(false));
 
         if let Some(out) = child.stdout.take() {
             let acc = per_pid.clone();
+            let gone = dead.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(out).lines().map_while(Result::ok) {
                     if let Some((pid, n)) = parse_count_line(&line) {
@@ -70,6 +79,7 @@ impl ConnEvents {
                         }
                     }
                 }
+                gone.store(true, Ordering::Relaxed);
             });
         }
         if let Some(err) = child.stderr.take() {
@@ -99,6 +109,7 @@ impl ConnEvents {
         Some(Self {
             per_pid,
             note,
+            dead,
             child,
         })
     }
@@ -115,8 +126,9 @@ impl ConnEvents {
         self.note.lock().ok().and_then(|n| n.clone())
     }
 
-    pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    /// 还在产出事件吗（stdout 没关）。
+    pub fn alive(&self) -> bool {
+        !self.dead.load(Ordering::Relaxed)
     }
 }
 

@@ -416,7 +416,7 @@ mod tests {
         let p = path_for(&dir, day_of(ts));
         let mut f = OpenOptions::new().append(true).open(&p).unwrap();
         writeln!(f, "{{ not json").unwrap();
-        writeln!(f, "").unwrap();
+        writeln!(f).unwrap();
         f.flush().unwrap();
         l.append(&flow(ts, "k", 2, 2)).unwrap();
         assert_eq!(l.read_day(day_of(ts)).len(), 2, "坏行跳过，好的照读");

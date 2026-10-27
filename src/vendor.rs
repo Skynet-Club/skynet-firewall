@@ -190,9 +190,9 @@ fn resolve_one(
         "Flatpak 应用".into()
     } else if exe.starts_with("/opt/") {
         "第三方（/opt 安装）".into()
-    } else if exe.contains("/.local/bin/") || exe.contains("/.cargo/bin/") {
-        "本地安装".into()
     } else {
+        // ~/.local/bin、~/.cargo/bin 以及其它自解压目录都是同一个答案，
+        // 没必要再单列一个分支（clippy 的 identical-blocks 就是这么来的）
         "本地安装".into()
     }
 }

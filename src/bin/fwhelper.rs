@@ -322,6 +322,12 @@ fn main() {
         // 账本：本帧相对上一帧的增量喂进分钟桶（同一分钟只累加，换分钟才落盘）。
         // 首帧只立基线——不然每次重启都把活连接的历史累计记成「这一分钟」的量。
         let deltas = fwcore::ledger::flow_deltas(&mut prev_totals, &snap.apps);
+        // 应用退出后把它的基线丢掉，这张表不该只增不减（长跑几周会攒下大量死 key）
+        if prev_totals.len() > 64 {
+            let live: std::collections::HashSet<String> =
+                snap.apps.iter().map(|a| a.key.clone()).collect();
+            prev_totals.retain(|k, _| live.contains(k));
+        }
         if let Some(recs) = bucket.push(snap.ts, &deltas) {
             for r in recs {
                 let _ = ledger.append(&r);

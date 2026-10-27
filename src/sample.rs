@@ -337,6 +337,16 @@ impl Sampler {
         self.events = Some(events);
     }
 
+    /// 事件源还活着吗。None = 压根没接（非 root / 没装 bpftrace）。
+    pub fn events_alive(&self) -> Option<bool> {
+        self.events.as_ref().map(|e| e.alive())
+    }
+
+    /// 彻底放弃事件源（重起也失败时）。
+    pub fn detach_events(&mut self) {
+        self.events = None;
+    }
+
     pub fn attach_names(&mut self, names: Arc<Mutex<NameCache>>) {
         self.names = Some(names);
     }
