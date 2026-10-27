@@ -30,6 +30,24 @@ tracepoint:syscalls:sys_enter_connect
 interval:s:1 { print(@c); clear(@c); }
 "#;
 
+/// bpftrace 的这一行 stderr 是不是真错误。
+///
+/// `Attached 2 probes` 是正常信息（它打到 stderr），当成错误会在底栏挂一句
+/// 「连接事件源不可用」——而事件其实在好好地产出。
+pub fn is_error_line(line: &str) -> bool {
+    let l = line.trim().to_lowercase();
+    if l.is_empty() {
+        return false;
+    }
+    l.starts_with("error")
+        || l.contains("error:")
+        || l.contains("permission")
+        || l.contains("not permitted")
+        || l.contains("failed")
+        || l.contains("cannot")
+        || l.contains("no probes")
+}
+
 /// 解析一行 bpftrace 输出：`@c[1234]: 5` → (1234, 5)。
 pub fn parse_count_line(line: &str) -> Option<(i32, u64)> {
     let rest = line.trim().strip_prefix("@c[")?;
@@ -88,6 +106,11 @@ impl ConnEvents {
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
                     let l = line.trim();
                     if l.is_empty() {
+                        continue;
+                    }
+                    // bpftrace 把「Attached 2 probes」这类正常信息也写到 stderr，
+                    // 一律当错误就会在底栏挂着「不可用」——而它其实干得好好的。
+                    if !is_error_line(l) {
                         continue;
                     }
                     // 只留第一句真正的原因，别让界面被 bpftrace 的唠叨淹没
@@ -186,6 +209,28 @@ mod tests {
             "@c[1]: ",
         ] {
             assert_eq!(parse_count_line(line), None, "不该解析：{line:?}");
+        }
+    }
+
+    /// 正常信息不能被当成错误（这个误报在界面上挂了两轮才发现）。
+    #[test]
+    fn attached_banner_is_not_an_error() {
+        assert!(!is_error_line("Attached 2 probes"));
+        assert!(!is_error_line(""));
+        assert!(!is_error_line("Reading from /sys/kernel/..."));
+    }
+
+    #[test]
+    fn real_errors_are_detected() {
+        for line in [
+            "ERROR: kprobe_events probe type not supported",
+            "stdin:3:16-48: ERROR: unsupported format specifier",
+            "Permission denied",
+            "Operation not permitted",
+            "failed to load BPF",
+            "No probes to attach",
+        ] {
+            assert!(is_error_line(line), "该认出是错误：{line}");
         }
     }
 
