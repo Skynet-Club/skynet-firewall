@@ -147,17 +147,8 @@ pub fn paint(
 ) {
     let p = ui.painter();
 
-    // 顶部一条极细的绿线：终端光标那种「亮着」的感觉
-    p.line_segment(
-        [
-            pos2(rect.left(), rect.top() - 4.0),
-            pos2(rect.right(), rect.top() - 4.0),
-        ],
-        Stroke::new(1.0, mx::BORDER),
-    );
-
     // 第一行：上下行两个数（这块存在的理由，字号最大）
-    let y1 = rect.top() + 3.0;
+    let y1 = rect.top() + 2.0;
     let mut x = rect.left();
     for (label, value, color) in [("↑", d.up_bps, mx::UP), ("↓", d.down_bps, mx::DOWN)] {
         p.text(
@@ -179,7 +170,7 @@ pub fn paint(
     }
 
     // 第二行：最忙的应用 + 它的速率
-    let y2 = rect.top() + 27.0;
+    let y2 = rect.top() + 24.0;
     p.text(
         pos2(rect.left(), y2),
         Align2::LEFT_TOP,
@@ -217,10 +208,19 @@ pub fn paint(
         );
     }
 
-    // 第三行：近 60 秒曲线 + 拦截数
-    let wave_h = 16.0;
+    // 第三行：近 60 秒曲线 + 拦截数。
+    // 「最忙」与波形之间用一条暗线分开——这条线原来画在窗顶上，位置不对：
+    // 顶上那条是装饰，这里这条是分组，后者才有信息量。
+    let sep_y = rect.top() + 38.0;
+    p.line_segment(
+        [
+            pos2(rect.left(), sep_y),
+            pos2(rect.right(), sep_y),
+        ],
+        Stroke::new(1.0, mx::BORDER),
+    );
     let wave_rect = Rect::from_min_max(
-        pos2(rect.left(), rect.bottom() - wave_h),
+        pos2(rect.left(), sep_y + 3.0),
         pos2(rect.right() - 40.0, rect.bottom() - 1.0),
     );
     sparkline(p, wave_rect, &d.wave);
@@ -324,6 +324,15 @@ pub fn fit(s: &str, max_w: f32, size: f32) -> String {
     out
 }
 
+/// 拖动落点：拖动起点 + **累计**位移。
+///
+/// 必须用累计值（egui 的 `drag_delta()`），不能用每帧的 `pointer.delta()` 去累加自己的状态——
+/// X11 下 `outer_rect` 不随窗口移动实时更新，读它算位移会拖不动或乱跳。
+/// 这个函数是纯的：同一个累计位移反复调用结果相同，不会越拖越偏。
+pub fn drag_target(base: egui::Pos2, cumulative: egui::Vec2) -> egui::Pos2 {
+    base + cumulative
+}
+
 /// 把一串速率归一化到 0..=1（给 sparkline 用）。全 0 时返回全 0，不画假波形。
 pub fn normalize(values: &[f64]) -> Vec<f32> {
     let peak = values.iter().copied().fold(0.0_f64, f64::max);
@@ -368,6 +377,19 @@ mod tests {
         assert_eq!(normalize(&[0.0, 50.0, 100.0, 25.0]), vec![0.0, 0.5, 1.0, 0.25]);
         // 全 0 不能除以 0，也不能画出一条假的平线
         assert_eq!(normalize(&[0.0, 0.0]), vec![0.0, 0.0]);
+    }
+
+    /// 同一个累计位移反复算，结果必须一样（防「每帧再加一次 delta」的漂移）。
+    #[test]
+    fn drag_target_is_idempotent_for_same_cumulative_delta() {
+        let base = pos2(100.0, 200.0);
+        let cum = vec2(30.0, -12.0);
+        let first = drag_target(base, cum);
+        let again = drag_target(base, cum);
+        assert_eq!(first, again, "同一累计位移不能算出两个位置");
+        assert_eq!(first, pos2(130.0, 188.0));
+        // 累计位移变大时位置才继续走，不是叠加上一次的结果
+        assert_eq!(drag_target(base, vec2(60.0, -12.0)), pos2(160.0, 188.0));
     }
 
     /// 展开图标的热区必须整个落在窗口内，否则用户点不到那一角。

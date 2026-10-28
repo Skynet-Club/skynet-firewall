@@ -168,6 +168,11 @@ pub struct Sentinel {
     big_outer: Option<egui::Rect>,
     /// 火柴盒是否钉在最上层（右上角图钉）。默认钉住——小窗就是拿来余光看的，被盖住就没意义。
     mini_pinned: bool,
+    /// 火柴盒自己维护的窗口位置。X11 下 `outer_rect` 不会随窗口移动实时更新，
+    /// 光靠它算位移会拖不动/乱跳，所以位置由我们记着。
+    mini_pos: Option<egui::Pos2>,
+    /// 这次拖动开始时的窗口左上角。
+    mini_drag_from: Option<egui::Pos2>,
     /// 每个应用「最近 60 秒新建了多少连接」的滚动窗口。
     /// 单看一秒抖动太大（一次请求要连 4 个地址就是 4），一分钟窗口才读得出趋势。
     conn_rings: std::collections::HashMap<String, crate::ebpf::ConnRing>,
@@ -366,6 +371,8 @@ impl Sentinel {
             big_size: None,
             big_outer: None,
             mini_pinned: true,
+            mini_pos: None,
+            mini_drag_from: None,
         }
     }
 
@@ -417,6 +424,8 @@ impl Sentinel {
             big_size: None,
             big_outer: None,
             mini_pinned: true,
+            mini_pos: None,
+            mini_drag_from: None,
         }
     }
 
@@ -524,6 +533,7 @@ impl Sentinel {
             }
         };
         eprintln!("收进火柴盒：挪到 ({}, {})", target.x, target.y);
+        self.mini_pos = Some(target);
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
         if self.mini_pinned {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -574,8 +584,29 @@ impl Sentinel {
                     ui.id().with("mini_drag"),
                     Sense::click_and_drag(),
                 );
+                // 拖动：自己搬窗口四个理由——
+                //   `ViewportCommand::StartDrag` 有 `has_focus()` 前提，图钉（置顶）一开就拿不到焦点，
+                //   命令被静默丢弃，表现是「钉住之后拖不动」；
+                //   而 `outer_rect` 在 X11 下不随窗口移动实时更新，拿它算位移会拖不动或乱跳。
+                // 所以用「拖动起点 + 累计位移」：起点自己记，位移用 egui 给的累积值。
                 if drag.drag_started() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    self.mini_drag_from = self
+                        .mini_pos
+                        .or_else(|| ui.ctx().input(|i| i.viewport().outer_rect).map(|r| r.min));
+                }
+                if drag.dragged() {
+                    let d = drag.drag_delta();
+                    if d != egui::Vec2::ZERO {
+                        if let Some(base) = self.mini_drag_from {
+                            let next = crate::mini::drag_target(base, d);
+                            self.mini_pos = Some(next);
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(next));
+                        }
+                    }
+                }
+                if drag.drag_stopped() {
+                    self.mini_drag_from = None;
                 }
                 let exp = ui.interact(
                     crate::mini::expand_rect(rect),
