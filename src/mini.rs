@@ -42,8 +42,9 @@ mod mx {
     pub const WAVE_BG: Color32 = Color32::from_rgb(0x0b, 0x24, 0x12);
     /// 网格：纯黑，压在深绿上就是雷达盘的刻度
     pub const GRID: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
-    /// 上行 / 下行之间的竖分隔线：深绿，比盘边亮一档才看得出是分组
-    pub const DIVIDER: Color32 = Color32::from_rgb(0x2f, 0x6b, 0x3d);
+    /// 上行 / 下行之间的竖分隔线：深绿。
+    /// 比盘边（#1b3d24）只亮一点——够看出是分组，又不跳出来抢数字的注意力。
+    pub const DIVIDER: Color32 = Color32::from_rgb(0x1c, 0x45, 0x26);
 }
 
 pub use mx::{BG as MINI_BG, BORDER as MINI_BORDER};
@@ -192,8 +193,9 @@ pub fn paint(
         );
     }
     // 竖分隔线：只在这两行数字的高度内，不碰下面的内容
+    // 只比数字矮一点：太长就像表格的竖框了
     p.line_segment(
-        [pos2(sep_x, y1 + 2.0), pos2(sep_x, y1 + 17.0)],
+        [pos2(sep_x, y1 + 4.5), pos2(sep_x, y1 + 14.0)],
         Stroke::new(1.0, mx::DIVIDER),
     );
 
