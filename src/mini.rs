@@ -269,8 +269,10 @@ pub fn paint(
         egui::StrokeKind::Inside,
     );
 
-    // 波形在盘内再缩 3px：贴到边框上会压住盘边，峰值也看不出"到顶了没有"
-    let plot = wave_rect.shrink(3.0);
+    // 波形在盘内再缩一圈：3px 在 2x 屏上只有 6 物理像素，看着仍然像贴着盘边，
+    // 所以放大到 6px（12 物理像素），谷值和峰值都能跟盘边明显分开。
+    // 注意这里缩的是**网纹盘**的边，不是小窗口的边框——盘本身离窗体边还有 9px 内容边距。
+    let plot = wave_rect.shrink(6.0);
     sparkline(p, plot, &d.wave_down, mx::DOWN);
     sparkline(p, plot, &d.wave_up, mx::UP);
 
