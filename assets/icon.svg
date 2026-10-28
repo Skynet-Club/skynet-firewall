@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Skynet Sentinel</title>
+  <desc>Skynet sentinel firewall mark: a boundary frame, a net grid across the whole field, and a solid sentinel block in the middle. Square corners only.</desc>
+
+  <!-- 底：近黑深绿，与火柴盒窗同色系 -->
+  <rect x="0" y="0" width="256" height="256" fill="#06120a"/>
+
+  <!-- 边界框：这一层是「防护」，也是取景框（与界面里展开图标的母题一致） -->
+  <rect x="15" y="15" width="226" height="226" fill="none" stroke="#00ff6a" stroke-width="8"/>
+
+  <!-- 网纹：3x3 天网格子，从框内缘一直到框内缘，暗绿退到背景 -->
+  <g stroke="#1b3d24" stroke-width="3">
+    <line x1="94" y1="25" x2="94" y2="231"/>
+    <line x1="162" y1="25" x2="162" y2="231"/>
+    <line x1="25" y1="94" x2="231" y2="94"/>
+    <line x1="25" y1="162" x2="231" y2="162"/>
+  </g>
+
+  <!-- 哨兵：正中一个实心块，落在中心格子里 -->
+  <rect x="105" y="105" width="46" height="46" fill="#00ff6a"/>
+
+</svg>
