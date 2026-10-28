@@ -586,20 +586,30 @@ impl Sentinel {
                 let drag = ui.interact(
                     full,
                     ui.id().with("mini_drag"),
-                    Sense::click_and_drag(),
+                    if self.mini_pinned {
+                        Sense::hover()
+                    } else {
+                        Sense::click_and_drag()
+                    },
                 );
                 // 拖动：自己搬窗口四个理由——
                 //   `ViewportCommand::StartDrag` 有 `has_focus()` 前提，图钉（置顶）一开就拿不到焦点，
                 //   命令被静默丢弃，表现是「钉住之后拖不动」；
                 //   而 `outer_rect` 在 X11 下不随窗口移动实时更新，拿它算位移会拖不动或乱跳。
                 // 所以用「拖动起点 + 累计位移」：起点自己记，位移用 egui 给的累积值。
-                // 拖动交给窗口系统（xdg_toplevel.move / _NET_WM_MOVERESIZE）。
+                // 钉住 = 位置锁定：此时整窗不响应拖动（Sense::hover 而不是 click_and_drag），
+                // 想挪位置先点图钉解开。这样"钉住"就有了明确的物理含义，
+                // 而不是一个只管层级、拖一下就跑掉的开关。
+                // 未钉住时的拖动交给窗口系统（xdg_toplevel.move / _NET_WM_MOVERESIZE）。
                 //
                 // 自己搬窗口不行：窗口一移动，指针相对窗口的位置马上变了，egui 认为指针已经
                 // 离开控件、drag 当场中断——表现就是「拖不动」或者「动一下就撒手」。
                 // StartDrag 由窗口系统 grab 指针，没有这个问题；唯一的前提是窗口要有焦点，
                 // 所以先发 Focus，下一帧再发 StartDrag（见 draw_mini 开头）。
-                if drag.drag_started() {
+                if drag.drag_started() && self.mini_pinned {
+                    eprintln!("钉子钉着，拖动被禁用（先点右上角图钉解开）");
+                }
+                if drag.drag_started() && !self.mini_pinned {
                     eprintln!("拖动开始");
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                     drag_pending = true;
