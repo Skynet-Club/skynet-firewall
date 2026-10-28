@@ -33,10 +33,8 @@ mod mx {
     pub const PRIMARY: Color32 = Color32::from_rgb(0x00, 0xff, 0x6a);
     /// 次要素（应用名、标签）
     pub const SECONDARY: Color32 = Color32::from_rgb(0x33, 0x93, 0x52);
-    /// 曲线
-    pub const WAVE: Color32 = Color32::from_rgb(0x00, 0xc9, 0x4f);
-    /// 上行 / 下行：两个绿要能分开，又不能跳出这套色
-    pub const UP: Color32 = Color32::from_rgb(0x6d, 0xff, 0xcb);
+    /// 上行 / 下行。上行用红（出来的是「我发出去了什么」，最该被注意到），下行用绿。
+    pub const UP: Color32 = Color32::from_rgb(0xff, 0x5f, 0x5f);
     pub const DOWN: Color32 = Color32::from_rgb(0x00, 0xe0, 0x5a);
     /// 拦截数：整套绿里唯一的警示色
     pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x4d, 0x4d);
@@ -54,8 +52,10 @@ pub struct MiniData {
     pub top_bps: f64,
     /// 最忙那个应用是下行更大（true）还是上行更大
     pub top_is_down: bool,
-    /// 近 60 秒的全机总速率，已归一化到 0..=1
-    pub wave: Vec<f32>,
+    /// 近 60 秒的全机上行，已归一化到 0..=1（与下行**共用**同一个峰值，两条线才可比）
+    pub wave_up: Vec<f32>,
+    /// 近 60 秒的全机下行，归一化口径同上
+    pub wave_down: Vec<f32>,
     /// 生效中的拦截规则数
     pub blocked: u64,
 }
@@ -208,6 +208,22 @@ pub fn paint(
         );
     }
 
+    // 拦截数放第二行右端：曲线现在横贯整个下半区，压在上面会看不清
+    if d.blocked > 0 {
+        let text = format!("拦{}", d.blocked);
+        let w = text_width(&text, 9.5);
+        let x = rect.right() - w;
+        if x > rect.left() + 23.0 + 20.0 {
+            p.text(
+                pos2(x, y2 + 1.0),
+                Align2::LEFT_TOP,
+                &text,
+                FontId::monospace(9.5),
+                mx::ALERT,
+            );
+        }
+    }
+
     // 第三行：近 60 秒曲线 + 拦截数。
     // 「最忙」与波形之间用一条暗线分开——这条线原来画在窗顶上，位置不对：
     // 顶上那条是装饰，这里这条是分组，后者才有信息量。
@@ -219,23 +235,13 @@ pub fn paint(
         ],
         Stroke::new(1.0, mx::BORDER),
     );
+    // 曲线与分割线同宽（左右都贴到内容区两端），上行红、下行绿，共用同一个峰值刻度
     let wave_rect = Rect::from_min_max(
         pos2(rect.left(), sep_y + 3.0),
-        pos2(rect.right() - 40.0, rect.bottom() - 1.0),
+        pos2(rect.right(), rect.bottom() - 1.0),
     );
-    sparkline(p, wave_rect, &d.wave);
-
-    if d.blocked > 0 {
-        let text = format!("拦{}", d.blocked);
-        let w = text_width(&text, 10.0);
-        p.text(
-            pos2(rect.right() - w, rect.bottom() - 13.0),
-            Align2::LEFT_TOP,
-            &text,
-            FontId::monospace(10.0),
-            mx::ALERT,
-        );
-    }
+    sparkline(p, wave_rect, &d.wave_down, mx::DOWN);
+    sparkline(p, wave_rect, &d.wave_up, mx::UP);
 
     // 右上角两个图标：左「弹回大窗」、右「钉住置顶」
     paint_expand(
@@ -253,7 +259,7 @@ pub fn paint(
 }
 
 /// 迷你折线。
-fn sparkline(p: &Painter, rect: Rect, wave: &[f32]) {
+fn sparkline(p: &Painter, rect: Rect, wave: &[f32], color: egui::Color32) {
     if rect.width() < 8.0 {
         return;
     }
@@ -279,7 +285,7 @@ fn sparkline(p: &Painter, rect: Rect, wave: &[f32]) {
             rect.left() + step * i as f32,
             rect.bottom() - rect.height() * v.clamp(0.0, 1.0),
         );
-        p.line_segment([prev, cur], Stroke::new(1.0, mx::WAVE));
+        p.line_segment([prev, cur], Stroke::new(1.0, color));
         prev = cur;
     }
 }
@@ -324,22 +330,21 @@ pub fn fit(s: &str, max_w: f32, size: f32) -> String {
     out
 }
 
-/// 拖动落点：拖动起点 + **累计**位移。
+/// 上下行**共用**一个峰值归一化。
 ///
-/// 必须用累计值（egui 的 `drag_delta()`），不能用每帧的 `pointer.delta()` 去累加自己的状态——
-/// X11 下 `outer_rect` 不随窗口移动实时更新，读它算位移会拖不动或乱跳。
-/// 这个函数是纯的：同一个累计位移反复调用结果相同，不会越拖越偏。
-pub fn drag_target(base: egui::Pos2, cumulative: egui::Vec2) -> egui::Pos2 {
-    base + cumulative
-}
-
-/// 把一串速率归一化到 0..=1（给 sparkline 用）。全 0 时返回全 0，不画假波形。
-pub fn normalize(values: &[f64]) -> Vec<f32> {
-    let peak = values.iter().copied().fold(0.0_f64, f64::max);
+/// 两条线画在同一块里，各归一各的就没法比了——上行 1 KB/s 和下行 10 MB/s 都会顶到天花板，
+/// 看上去一样高。共用峰值之后，谁大谁小一眼能看出来。
+pub fn normalize_pair(up: &[f64], down: &[f64]) -> (Vec<f32>, Vec<f32>) {
+    let peak = up
+        .iter()
+        .chain(down.iter())
+        .copied()
+        .fold(0.0_f64, f64::max);
     if peak <= 0.0 {
-        return vec![0.0; values.len()];
+        return (vec![0.0; up.len()], vec![0.0; down.len()]);
     }
-    values.iter().map(|v| (v / peak) as f32).collect()
+    let f = |v: &[f64]| v.iter().map(|x| (x / peak) as f32).collect::<Vec<f32>>();
+    (f(up), f(down))
 }
 
 #[cfg(test)]
@@ -373,23 +378,17 @@ mod tests {
     }
 
     #[test]
-    fn normalize_keeps_shape_and_handles_all_zero() {
-        assert_eq!(normalize(&[0.0, 50.0, 100.0, 25.0]), vec![0.0, 0.5, 1.0, 0.25]);
-        // 全 0 不能除以 0，也不能画出一条假的平线
-        assert_eq!(normalize(&[0.0, 0.0]), vec![0.0, 0.0]);
-    }
-
-    /// 同一个累计位移反复算，结果必须一样（防「每帧再加一次 delta」的漂移）。
-    #[test]
-    fn drag_target_is_idempotent_for_same_cumulative_delta() {
-        let base = pos2(100.0, 200.0);
-        let cum = vec2(30.0, -12.0);
-        let first = drag_target(base, cum);
-        let again = drag_target(base, cum);
-        assert_eq!(first, again, "同一累计位移不能算出两个位置");
-        assert_eq!(first, pos2(130.0, 188.0));
-        // 累计位移变大时位置才继续走，不是叠加上一次的结果
-        assert_eq!(drag_target(base, vec2(60.0, -12.0)), pos2(160.0, 188.0));
+    fn normalize_pair_shares_one_scale() {
+        // 上行最大 100、下行最大 400 → 共用 400 这个峰值
+        let (u, d) = normalize_pair(&[0.0, 100.0], &[200.0, 400.0]);
+        assert_eq!(u, vec![0.0, 0.25], "上行不能被自己顶满");
+        assert_eq!(d, vec![0.5, 1.0], "下行才是满格的那条");
+        // 全 0 不能除以 0，也不能画出假波形
+        let (u, d) = normalize_pair(&[0.0, 0.0], &[0.0, 0.0]);
+        assert_eq!((u, d), (vec![0.0, 0.0], vec![0.0, 0.0]));
+        // 全在上行时，下行应该是零线
+        let (u, d) = normalize_pair(&[50.0], &[0.0]);
+        assert_eq!((u, d), (vec![1.0], vec![0.0]));
     }
 
     /// 展开图标的热区必须整个落在窗口内，否则用户点不到那一角。

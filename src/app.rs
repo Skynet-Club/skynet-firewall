@@ -171,8 +171,10 @@ pub struct Sentinel {
     /// 火柴盒自己维护的窗口位置。X11 下 `outer_rect` 不会随窗口移动实时更新，
     /// 光靠它算位移会拖不动/乱跳，所以位置由我们记着。
     mini_pos: Option<egui::Pos2>,
-    /// 这次拖动开始时的窗口左上角。
-    mini_drag_from: Option<egui::Pos2>,
+    /// 上一帧按下了拖动，这一帧发 StartDrag。
+    /// 为什么要隔一帧：egui-winit 处理 `StartDrag` 时有 `window.has_focus()` 前提，
+    /// 而图钉（置顶）打开后窗口往往不在焦点上；先发 `Focus`，下一帧它才真的开始拖。
+    mini_drag_pending: bool,
     /// 每个应用「最近 60 秒新建了多少连接」的滚动窗口。
     /// 单看一秒抖动太大（一次请求要连 4 个地址就是 4），一分钟窗口才读得出趋势。
     conn_rings: std::collections::HashMap<String, crate::ebpf::ConnRing>,
@@ -372,7 +374,7 @@ impl Sentinel {
             big_outer: None,
             mini_pinned: true,
             mini_pos: None,
-            mini_drag_from: None,
+            mini_drag_pending: false,
         }
     }
 
@@ -425,7 +427,7 @@ impl Sentinel {
             big_outer: None,
             mini_pinned: true,
             mini_pos: None,
-            mini_drag_from: None,
+            mini_drag_pending: false,
         }
     }
 
@@ -463,20 +465,16 @@ impl Sentinel {
             .iter()
             .filter(|a| a.bps() >= 1.0)
             .max_by(|a, b| a.bps().total_cmp(&b.bps()));
-        let sums: Vec<f64> = self
-            .total
-            .up
-            .iter()
-            .zip(self.total.down.iter())
-            .map(|(u, d)| u + d)
-            .collect();
+        // 上下行共用峰值归一化：各归一各的会让 1 KB/s 和 10 MB/s 都顶到天花板，没法比
+        let (wave_up, wave_down) = crate::mini::normalize_pair(&self.total.up, &self.total.down);
         crate::mini::MiniData {
             up_bps: up_now,
             down_bps: down_now,
             top_name: top.map(|a| a.name.clone()).unwrap_or_default(),
             top_bps: top.map(|a| a.bps()).unwrap_or(0.0),
             top_is_down: top.map(|a| a.down_bps >= a.up_bps).unwrap_or(true),
-            wave: crate::mini::normalize(&sums),
+            wave_up,
+            wave_down,
             blocked: self.snap.rule_count as u64,
         }
     }
@@ -567,8 +565,14 @@ impl Sentinel {
     /// 火柴盒形态下的一帧：只画那三行。
     fn draw_mini(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        if self.mini_drag_pending {
+            self.mini_drag_pending = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
         let data = self.mini_data();
         let mut back = false;
+        let mut drag_pending = false;
+        let mut moved_to: Option<egui::Pos2> = None;
         egui::CentralPanel::no_frame()
             .frame(
                 Frame::NONE
@@ -589,24 +593,26 @@ impl Sentinel {
                 //   命令被静默丢弃，表现是「钉住之后拖不动」；
                 //   而 `outer_rect` 在 X11 下不随窗口移动实时更新，拿它算位移会拖不动或乱跳。
                 // 所以用「拖动起点 + 累计位移」：起点自己记，位移用 egui 给的累积值。
+                // 拖动交给窗口系统（xdg_toplevel.move / _NET_WM_MOVERESIZE）。
+                //
+                // 自己搬窗口不行：窗口一移动，指针相对窗口的位置马上变了，egui 认为指针已经
+                // 离开控件、drag 当场中断——表现就是「拖不动」或者「动一下就撒手」。
+                // StartDrag 由窗口系统 grab 指针，没有这个问题；唯一的前提是窗口要有焦点，
+                // 所以先发 Focus，下一帧再发 StartDrag（见 draw_mini 开头）。
                 if drag.drag_started() {
-                    self.mini_drag_from = self
-                        .mini_pos
-                        .or_else(|| ui.ctx().input(|i| i.viewport().outer_rect).map(|r| r.min));
-                }
-                if drag.dragged() {
-                    let d = drag.drag_delta();
-                    if d != egui::Vec2::ZERO {
-                        if let Some(base) = self.mini_drag_from {
-                            let next = crate::mini::drag_target(base, d);
-                            self.mini_pos = Some(next);
-                            ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(next));
-                        }
-                    }
+                    eprintln!("拖动开始");
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                    drag_pending = true;
                 }
                 if drag.drag_stopped() {
-                    self.mini_drag_from = None;
+                    eprintln!(
+                        "拖动结束，窗口位置 {:?}",
+                        ui.ctx().input(|i| i.viewport().outer_rect).map(|r| r.min)
+                    );
+                    // 记下系统挪到的位置，下次进入火柴盒前做基准
+                    if let Some(r) = ui.ctx().input(|i| i.viewport().outer_rect) {
+                        moved_to = Some(r.min);
+                    }
                 }
                 let exp = ui.interact(
                     crate::mini::expand_rect(rect),
@@ -657,6 +663,12 @@ impl Sentinel {
                     self.mini_pinned,
                 );
             });
+        if drag_pending {
+            self.mini_drag_pending = true;
+        }
+        if let Some(p) = moved_to {
+            self.mini_pos = Some(p);
+        }
         if back {
             self.leave_mini(&ctx);
         }
