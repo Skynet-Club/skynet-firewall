@@ -1,22 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <title>Skynet Sentinel</title>
-  <desc>Skynet sentinel firewall mark: a boundary frame, a net grid across the whole field, and a solid sentinel block in the middle. Square corners only.</desc>
-
-  <!-- 底：近黑深绿，与火柴盒窗同色系 -->
-  <rect x="0" y="0" width="256" height="256" fill="#06120a"/>
-
-  <!-- 边界框：这一层是「防护」，也是取景框（与界面里展开图标的母题一致） -->
-  <rect x="15" y="15" width="226" height="226" fill="none" stroke="#00ff6a" stroke-width="8"/>
-
-  <!-- 网纹：3x3 天网格子，从框内缘一直到框内缘，暗绿退到背景 -->
-  <g stroke="#1b3d24" stroke-width="3">
-    <line x1="94" y1="25" x2="94" y2="231"/>
-    <line x1="162" y1="25" x2="162" y2="231"/>
-    <line x1="25" y1="94" x2="231" y2="94"/>
-    <line x1="25" y1="162" x2="231" y2="162"/>
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 238.554 238.554">
+  <defs>
+    <style>
+      .cls-1{fill:none}
+      .cls-2{fill:#000000}
+      .cls-3{fill:#2f5e1c}
+      .cls-4{fill:#91a925}
+      .cls-5{fill:url(#radial-gradient-1);stroke:#cccccc;stroke-width:4;stroke-miterlimit:10}
+    </style>
+    <radialGradient id="radial-gradient-1" cx="118.975" cy="116.136" r="24.066" gradientUnits="userSpaceOnUse">
+      <stop offset="0.2284" stop-color="#e00c1d"/>
+      <stop offset="0.3287" stop-color="#83060f" data-vc-midpoint="0.13"/>
+      <stop offset="1" stop-color="#270000"/>
+    </radialGradient>
+  </defs>
+  <title>Asset 12</title>
+  <g id="Asset_12" data-name="Asset 12">
+    <g>
+      <path d="M0 0 L238.554 0 L238.554 238.554 L0 238.554 Z" class="cls-1"/>
+      <g>
+        <path d="M188.75 119.277 L216.215 109.278 L119.277 82.123 Z" class="cls-2"/>
+        <path d="M57.221 123.219 L35.604 126.516 L119.277 148.092 Z" class="cls-2"/>
+        <path d="M119.277 15.759 L119.277 15.759 L119.277 15.759 L119.277 81.962 L119.277 148.092 L22.037 109.117 L22.037 50.434 Z M35.604 180.902 L35.604 126.516 L119.277 148.092 L119.277 221.548 Z" class="cls-3"/>
+        <path d="M118.975 15.759 L118.975 15.759 L118.975 15.759 L118.975 81.962 L118.975 81.962 L216.215 109.117 L216.215 50.434 Z M202.647 180.902 L202.647 126.516 L118.975 81.962 L118.975 221.548 Z" class="cls-4"/>
+        <path d="M94.909 116.136 C94.909 92.936 124.754 83.217 138.432 101.97 C141.44 106.094 143.041 111.031 143.041 116.136 C143.041 139.336 113.195 149.055 99.518 130.302 C96.509 126.178 94.909 121.241 94.909 116.136 Z" class="cls-5"/>
+      </g>
+    </g>
   </g>
-
-  <!-- 哨兵：正中一个实心块，落在中心格子里 -->
-  <rect x="105" y="105" width="46" height="46" fill="#00ff6a"/>
-
 </svg>

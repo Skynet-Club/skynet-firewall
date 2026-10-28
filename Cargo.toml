@@ -1,6 +1,6 @@
 [package]
 name = "skynet-firewall"
-version = "1.0.72"
+version = "1.0.73"
 edition = "2021"
 license = "MIT"
 description = "天网哨兵 — 联网进程观测与按应用拦截"
