@@ -166,6 +166,8 @@ pub struct Sentinel {
     big_size: Option<egui::Vec2>,
     /// 进火柴盒之前的窗口外框位置：缩小时按它的右下角对齐，弹回时也回到原位。
     big_outer: Option<egui::Rect>,
+    /// 火柴盒是否钉在最上层（右上角图钉）。默认钉住——小窗就是拿来余光看的，被盖住就没意义。
+    mini_pinned: bool,
     /// 每个应用「最近 60 秒新建了多少连接」的滚动窗口。
     /// 单看一秒抖动太大（一次请求要连 4 个地址就是 4），一分钟窗口才读得出趋势。
     conn_rings: std::collections::HashMap<String, crate::ebpf::ConnRing>,
@@ -363,6 +365,7 @@ impl Sentinel {
             mini_mode: false,
             big_size: None,
             big_outer: None,
+            mini_pinned: true,
         }
     }
 
@@ -413,6 +416,7 @@ impl Sentinel {
             mini_mode: false,
             big_size: None,
             big_outer: None,
+            mini_pinned: true,
         }
     }
 
@@ -521,6 +525,11 @@ impl Sentinel {
         };
         eprintln!("收进火柴盒：挪到 ({}, {})", target.x, target.y);
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
+        if self.mini_pinned {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+        }
     }
 
     /// 从火柴盒弹回大窗。
@@ -541,6 +550,8 @@ impl Sentinel {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.min));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // 大窗不该钉在最上层
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
     }
 
     /// 火柴盒形态下的一帧：只画那三行。
@@ -578,12 +589,42 @@ impl Sentinel {
                     eprintln!("火柴盒：点了右上角的展开图标");
                     back = true;
                 }
+                let pin = ui.interact(
+                    crate::mini::pin_rect(rect),
+                    ui.id().with("pin"),
+                    Sense::click(),
+                );
+                if pin.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if pin.clicked() {
+                    self.mini_pinned = !self.mini_pinned;
+                    eprintln!(
+                        "火柴盒：置顶{}",
+                        if self.mini_pinned { "开" } else { "关" }
+                    );
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                            if self.mini_pinned {
+                                egui::WindowLevel::AlwaysOnTop
+                            } else {
+                                egui::WindowLevel::Normal
+                            },
+                        ));
+                }
                 // 键盘兜底：小窗有焦点时按 Esc 也能回去
                 if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                     eprintln!("火柴盒：按了 Esc");
                     back = true;
                 }
-                crate::mini::paint(ui, rect, &data, exp.hovered());
+                crate::mini::paint(
+                    ui,
+                    rect,
+                    &data,
+                    exp.hovered(),
+                    pin.hovered(),
+                    self.mini_pinned,
+                );
             });
         if back {
             self.leave_mini(&ctx);
@@ -1878,8 +1919,11 @@ impl eframe::App for Sentinel {
                 self.qa_box_at = None;
                 eprintln!("QA：到点收成火柴盒形态");
                 self.enter_mini(ui.ctx());
-                self.qa_back_at =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                // FWMON_QA_KEEP=1 时停在火柴盒不自动返回，方便验证图标与置顶
+                if std::env::var("FWMON_QA_KEEP").is_err() {
+                    self.qa_back_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                }
             }
         }
         self.handle_tray(ui.ctx());

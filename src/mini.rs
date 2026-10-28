@@ -17,8 +17,9 @@ use egui::{pos2, vec2, Align2, FontId, Painter, Rect, Stroke, Ui};
 pub const W: f32 = 208.0;
 pub const H: f32 = 88.0;
 
-/// 展开图标占的方块（右上角）。
-const EXPAND: f32 = 18.0;
+/// 右上角两个图标的尺寸与间距：图钉贴最右缘，展开在它左边。
+const ICON: f32 = 18.0;
+const ICON_GAP: f32 = 4.0;
 
 /// Matrix 配色：黑底、磷光绿、等宽字。
 ///
@@ -59,9 +60,55 @@ pub struct MiniData {
     pub blocked: u64,
 }
 
-/// 展开图标占的方块。绘制与热区必须用同一个算法，差一个像素就「看得到点不着」。
+/// 图钉占的方块（贴最右缘）。
+pub fn pin_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(pos2(rect.right() - ICON, rect.top()), vec2(ICON, ICON))
+}
+
+/// 展开图标占的方块（图钉左边）。绘制与热区必须用同一个算法，
+/// 差一个像素就「看得到点不着」。
 pub fn expand_rect(rect: Rect) -> Rect {
-    Rect::from_min_size(pos2(rect.right() - EXPAND, rect.top()), vec2(EXPAND, EXPAND))
+    Rect::from_min_size(
+        pos2(rect.right() - ICON * 2.0 - ICON_GAP, rect.top()),
+        vec2(ICON, ICON),
+    )
+}
+
+/// 图钉：一条横帽 + 一根针身 + 一个尖。固定中时在帽两端加两道短竖线，
+/// 像钉子被按下去——不用颜色也能分辨状态。
+pub fn paint_pin(p: &Painter, rect: Rect, color: egui::Color32, pinned: bool) {
+    let c = rect.center();
+    let s = Stroke::new(1.2, color);
+    // 斜 45°：正立的图钉（横帽 + 竖杆）看起来就是个字母 T，认不出来。
+    // 针尖在左下，帽在右上。
+    let (ux, uy) = (0.7071, -0.7071);
+    let tip = pos2(c.x - 3.6, c.y + 3.6);
+    let head = pos2(c.x + 1.8, c.y - 1.8);
+    // 针身
+    p.line_segment([tip, head], s);
+    // 尖：从针尖再延一小段（收成一点）
+    p.line_segment([tip, pos2(tip.x - 1.4, tip.y + 1.4)], Stroke::new(1.6, color));
+    // 帽：垂直于针身的一条短线
+    let (vx, vy) = (0.7071, 0.7071);
+    let w = if pinned { 3.4 } else { 2.9 };
+    p.line_segment(
+        [
+            pos2(head.x - vx * w, head.y - vy * w),
+            pos2(head.x + vx * w, head.y + vy * w),
+        ],
+        if pinned { Stroke::new(1.8, color) } else { s },
+    );
+    // 钉住时再加一道平行短线：像被按进去的第二层帽
+    if pinned {
+        let off = 1.6;
+        p.line_segment(
+            [
+                pos2(head.x - vx * w + ux * off, head.y - vy * w + uy * off),
+                pos2(head.x + vx * w + ux * off, head.y + vy * w + uy * off),
+            ],
+            Stroke::new(1.2, color),
+        );
+    }
 }
 
 /// 展开图标：中心实心方块 + 四角向外的射线。
@@ -90,7 +137,14 @@ pub fn paint_expand(p: &Painter, rect: Rect, color: egui::Color32) {
 }
 
 /// 画火柴盒内容。`rect` 是内容区（已扣掉外边距）。
-pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool) {
+pub fn paint(
+    ui: &mut Ui,
+    rect: Rect,
+    d: &MiniData,
+    expand_hot: bool,
+    pin_hot: bool,
+    pinned: bool,
+) {
     let p = ui.painter();
 
     // 顶部一条极细的绿线：终端光标那种「亮着」的感觉
@@ -183,17 +237,36 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool) {
         );
     }
 
-    // 右上角：切回大窗的图标（悬停时提亮到磷光绿）
+    // 右上角两个图标：左「弹回大窗」、右「钉住置顶」
     paint_expand(
         p,
         expand_rect(rect),
         if expand_hot { mx::PRIMARY } else { mx::SECONDARY },
     );
+    paint_pin(
+        p,
+        pin_rect(rect),
+        // 固定中就是「正在起作用」，用主色；未固定用次要色
+        if pinned || pin_hot { mx::PRIMARY } else { mx::SECONDARY },
+        pinned,
+    );
 }
 
 /// 迷你折线。
 fn sparkline(p: &Painter, rect: Rect, wave: &[f32]) {
-    if wave.len() < 2 || rect.width() < 8.0 {
+    if rect.width() < 8.0 {
+        return;
+    }
+    if wave.len() < 2 {
+        // 还没攒够点：画一条贴底的暗线，让人看出「这里本来有波形、只是现在没流量」，
+        // 而不是像少画了一块
+        p.line_segment(
+            [
+                pos2(rect.left(), rect.bottom()),
+                pos2(rect.right(), rect.bottom()),
+            ],
+            Stroke::new(1.0, mx::BORDER),
+        );
         return;
     }
     let step = rect.width() / (wave.len() - 1) as f32;
@@ -299,10 +372,16 @@ mod tests {
 
     /// 展开图标的热区必须整个落在窗口内，否则用户点不到那一角。
     #[test]
-    fn expand_hotspot_sits_inside_the_box() {
+    fn both_icon_hotspots_sit_inside_the_box() {
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(W, H)).shrink(9.0);
         let e = expand_rect(rect);
+        let p = pin_rect(rect);
         assert!(rect.contains_rect(e), "展开图标跑到内容区外了：{e:?}");
-        assert!(e.width() >= 16.0, "热区太小不好点：{}", e.width());
+        assert!(rect.contains_rect(p), "图钉跑到内容区外了：{p:?}");
+        assert!(e.width() >= 16.0 && p.width() >= 16.0, "热区太小不好点");
+        // 两个不能重叠，否则点击会串
+        assert!(!e.intersects(p), "展开与图钉的热区重叠了：{e:?} / {p:?}");
+        // 图钉必须比展开更靠右
+        assert!(p.left() >= e.right(), "图钉应该在展开图标的右边");
     }
 }
