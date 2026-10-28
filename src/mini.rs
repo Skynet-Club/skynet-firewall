@@ -68,8 +68,11 @@ pub struct MiniData {
 
 /// 第一行两列的固定偏移（相对内容区左边缘）。绘制与测试共用同一组数，
 /// 改这里就等于改「数字在哪」，不会出现测试和实际各说各话。
-pub const SEP_DX: f32 = 86.0;
-pub const DOWN_DX: f32 = SEP_DX + 9.0;
+pub const SEP_DX: f32 = 70.0;
+pub const DOWN_DX: f32 = SEP_DX + 8.0;
+/// 第一行数字与箭头的字号。比正文小一档才「精致」——原来 16px 在这个 88px 高的窗里像个标题。
+pub const NUM_SIZE: f32 = 13.5;
+const ARROW_SIZE: f32 = 10.5;
 
 /// 图钉占的方块（贴最右缘）。
 pub fn pin_rect(rect: Rect) -> Rect {
@@ -165,36 +168,37 @@ pub fn paint(
     // 两组的起点**各自写死**，中间一条竖线分开。原来第二组的 x 是跟着第一组的宽度累加出来的，
     // 所以「200B」变成「1.8M」时整组会往右窜——两秒就跳一次，读不下去。
     // 数字本身是左对齐（跟着箭头长），最多 6 个字符（如 999.9K），不会越过竖线。
-    let y1 = rect.top() + 2.0;
+    let y1 = rect.top() + 3.0;
     let sep_x = rect.left() + SEP_DX;
     let down_x = rect.left() + DOWN_DX;
     for (x, label, value, color) in [
         (rect.left(), "↑", d.up_bps, mx::UP),
         (down_x, "↓", d.down_bps, mx::DOWN),
     ] {
+        // 箭头比数字小一档、往下压 1px，跟数字的视觉中线对齐（等宽字体的上下留白不一样）
         p.text(
-            pos2(x, y1 + 1.0),
+            pos2(x, y1 + 1.5),
             Align2::LEFT_TOP,
             label,
-            FontId::monospace(12.0),
+            FontId::monospace(ARROW_SIZE),
             color,
         );
         p.text(
-            pos2(x + 12.0, y1),
+            pos2(x + 11.0, y1),
             Align2::LEFT_TOP,
             &compact_bps(value),
-            FontId::monospace(16.0),
+            FontId::monospace(NUM_SIZE),
             mx::PRIMARY,
         );
     }
     // 竖分隔线：只在这两行数字的高度内，不碰下面的内容
     p.line_segment(
-        [pos2(sep_x, y1 + 3.0), pos2(sep_x, y1 + 21.0)],
+        [pos2(sep_x, y1 + 2.0), pos2(sep_x, y1 + 17.0)],
         Stroke::new(1.0, mx::DIVIDER),
     );
 
     // 第二行：最忙的应用 + 它的速率
-    let y2 = rect.top() + 24.0;
+    let y2 = rect.top() + 22.0;
     p.text(
         pos2(rect.left(), y2),
         Align2::LEFT_TOP,
@@ -449,7 +453,7 @@ mod tests {
     fn value_columns_ignore_the_number_width() {
         // 最长会出现的数值（"999.9K" 六个字符）加上箭头，必须还在竖线左边
         for v in [0.0, 999.0, 1234.0, 999_900.0, 9_900_000.0] {
-            let w = 12.0 + text_width(&compact_bps(v), 16.0);
+            let w = 11.0 + text_width(&compact_bps(v), NUM_SIZE);
             assert!(
                 w < SEP_DX,
                 "{v} 的显示宽度 {w} 越过了竖线 {SEP_DX}，两列会打架"
