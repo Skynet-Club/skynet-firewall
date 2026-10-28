@@ -345,7 +345,11 @@ impl Sentinel {
             level_hint_at: qa_level.map(|_| std::time::Instant::now()),
             qa_hold_hint: qa_level.is_some(),
             conn_rings: std::collections::HashMap::new(),
-            mini: crate::mini::MiniWindow::default(),
+            mini: {
+                let mut m = crate::mini::MiniWindow::default();
+                m.visible = crate::mini::MiniWindow::shown_at_start();
+                m
+            },
         }
     }
 
@@ -390,7 +394,12 @@ impl Sentinel {
             level_hint_at: None,
             qa_hold_hint: false,
             conn_rings: std::collections::HashMap::new(),
-            mini: crate::mini::MiniWindow::default(),
+            // 测试基线：浮窗在。这样关窗行为的断言不依赖机器上的环境变量。
+            mini: {
+                let mut m = crate::mini::MiniWindow::default();
+                m.visible = true;
+                m
+            },
         }
     }
 
@@ -449,8 +458,9 @@ impl Sentinel {
         };
         match self.mini.show(ctx, &data) {
             crate::mini::MiniAction::None => {}
-            crate::mini::MiniAction::ShowMain => {
-                // 从托盘/最小化状态里叫回来：先显示、取消最小化、再给焦点
+            // 两种显示模式互斥：从火柴盒切回大窗，浮窗同时收起来
+            crate::mini::MiniAction::ShowMain | crate::mini::MiniAction::Hide => {
+                self.mini.visible = false;
                 for cmd in [
                     egui::ViewportCommand::Visible(true),
                     egui::ViewportCommand::Minimized(false),
@@ -459,7 +469,6 @@ impl Sentinel {
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, cmd);
                 }
             }
-            crate::mini::MiniAction::Hide => self.mini.visible = false,
             crate::mini::MiniAction::Quit => {
                 self.shutdown();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -952,6 +961,11 @@ impl Sentinel {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
                         }
                         if win_button(ui, WinBtn::Min) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        // 最小化的左边：切到火柴盒模式（两种显示互斥）
+                        if win_button(ui, WinBtn::Mini) {
+                            self.mini.visible = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                     });
@@ -2193,6 +2207,8 @@ enum WinBtn {
     Min,
     Max,
     Close,
+    /// 收进火柴盒（与浮窗右上角那个「弹出去」图标成对）
+    Mini,
 }
 
 fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
@@ -2223,6 +2239,26 @@ fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
         WinBtn::Close => {
             p.line_segment([r.left_top(), r.right_bottom()], stroke);
             p.line_segment([r.right_top(), r.left_bottom()], stroke);
+        }
+        WinBtn::Mini => {
+            // 中心实心块 + 四个角标（取景框）。块被框在四角里 = 收进火柴盒；
+            // 浮窗那个是「同一个块 + 四角向外的射线」= 弹出去。两块互为反相，成套。
+            //
+            // 不用完整方框：那样跟旁边的「最大化」空方框几乎一样，一眼分不出。
+            let ctr = r.center();
+            let half = r.height() * 0.26;
+            p.rect_filled(
+                Rect::from_center_size(ctr, vec2(half * 2.0, half * 2.0)),
+                CornerRadius::same(0),
+                c,
+            );
+            let arm = r.height() * 0.30;
+            let off = vec2(r.width() * 0.5, r.height() * 0.5);
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = pos2(ctr.x + sx * off.x, ctr.y + sy * off.y);
+                p.line_segment([corner, pos2(corner.x - sx * arm, corner.y)], stroke);
+                p.line_segment([corner, pos2(corner.x, corner.y - sy * arm)], stroke);
+            }
         }
     }
     resp.clicked()

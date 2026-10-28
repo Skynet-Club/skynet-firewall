@@ -7,9 +7,8 @@
 //! 注意 Wayland 下合成器可能不给「置顶」和「指定位置」——那属于窗口系统的权限，
 //! 不是本程序能决定的，所以第一次显示时给一次位置，之后交给用户拖动。
 
-use crate::theme;
 use egui::{
-    pos2, vec2, Align2, Context, FontId, Frame, Rect, Sense, Stroke, ViewportBuilder,
+    pos2, vec2, Align2, Color32, Context, FontId, Frame, Rect, Sense, Stroke, ViewportBuilder,
     ViewportCommand, ViewportId,
 };
 
@@ -18,6 +17,29 @@ pub const W: f32 = 208.0;
 pub const H: f32 = 88.0;
 /// 离屏幕右下角留的空。
 const EDGE: f32 = 22.0;
+/// 展开图标占的方形区域（右上角）
+const EXPAND: f32 = 18.0;
+
+/// Matrix 配色：黑底、磷光绿、等宽字。
+///
+/// 只在火柴盒里用，不进 theme：主界面是工程灰，这块是「终端里的眼睛」，
+/// 两套色板混在一起会互相削味道。
+mod mx {
+    use egui::Color32;
+    pub const BG: Color32 = Color32::from_rgb(0x06, 0x08, 0x06);
+    pub const BORDER: Color32 = Color32::from_rgb(0x1b, 0x3d, 0x24);
+    /// 主数字：磷光绿
+    pub const PRIMARY: Color32 = Color32::from_rgb(0x00, 0xff, 0x6a);
+    /// 次要素（应用名、标签）
+    pub const SECONDARY: Color32 = Color32::from_rgb(0x33, 0x93, 0x52);
+    /// 曲线
+    pub const WAVE: Color32 = Color32::from_rgb(0x00, 0xc9, 0x4f);
+    /// 上行 / 下行：两个绿要能分开，又不能跳出这套色
+    pub const UP: Color32 = Color32::from_rgb(0x6d, 0xff, 0xcb);
+    pub const DOWN: Color32 = Color32::from_rgb(0x00, 0xe0, 0x5a);
+    /// 拦截数：整套绿里唯一的警示色
+    pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x4d, 0x4d);
+}
 
 const VIEWPORT: &str = "sentinel-mini";
 
@@ -58,22 +80,41 @@ pub enum MiniAction {
 pub struct MiniWindow {
     placed: bool,
     pub visible: bool,
+    /// 上一帧要求过「开始拖动」，这一帧才真正发命令。
+    ///
+    /// 为什么不能同一帧发：egui-winit 处理 `StartDrag` 时有个 `window.has_focus()` 前提
+    /// （源码里写着，X11 上不检查会把输入永久抓走），而点浮窗时焦点往往还在别处。
+    /// 所以先发 `Focus`，下一帧窗口有焦点了再发 `StartDrag`——一帧 16ms，手感上察觉不到。
+    pending_drag: bool,
 }
 
 impl Default for MiniWindow {
     fn default() -> Self {
         Self {
             placed: false,
-            visible: true,
+            // 启动只显示大窗：火柴盒是「切过去」的一种模式，不该一开机就同时挂两块。
+            // 环境变量不在这里读——Default 必须是确定性的，否则测试会跟着机器环境飘。
+            visible: false,
+            pending_drag: false,
         }
     }
 }
 
 impl MiniWindow {
+    /// 启动时是否先亮着。只有 QA 用（`FWMON_QA_MINI=1`），正常运行是切过去才显示。
+    pub fn shown_at_start() -> bool {
+        std::env::var("FWMON_QA_MINI").ok().as_deref() == Some("1")
+    }
+
     /// 画一帧。返回主程序该处理的动作。
     pub fn show(&mut self, ctx: &Context, d: &MiniData) -> MiniAction {
         if !self.visible {
             return MiniAction::None;
+        }
+        // 上一帧按下了拖动：现在窗口应该已经有焦点，可以真的开始拖了
+        if self.pending_drag {
+            self.pending_drag = false;
+            ctx.send_viewport_cmd_to(vid(), ViewportCommand::StartDrag);
         }
         let mut action = MiniAction::None;
         // 拖动要在闭包外发：Panel::show 会以可变借用拿走 ctx，
@@ -107,30 +148,61 @@ impl MiniWindow {
                 egui::CentralPanel::default()
                     .frame(
                         Frame::NONE
-                            .fill(theme::BG)
-                            .stroke(Stroke::new(1.0, theme::SEP))
+                            .fill(mx::BG)
+                            .stroke(Stroke::new(1.0, mx::BORDER))
                             .inner_margin(egui::Margin::ZERO),
                     )
                     .show(ctx, |ui| {
                         // 整窗都是拖动/点击区（含边缘那 9px），内容再往里缩
                         let full = ui.max_rect();
                         let rect = full.shrink(9.0);
+                        // 顶部一条极细的绿线：终端光标的那种「亮着」的感觉
+                        ui.painter().line_segment(
+                            [pos2(rect.left(), rect.top() - 4.0), pos2(rect.right(), rect.top() - 4.0)],
+                            Stroke::new(1.0, mx::BORDER),
+                        );
                         // 整块都是可拖可点的：无边框窗口没有标题栏，只能自己给
                         let resp = ui.interact(
                             full,
                             ui.id().with("drag"),
                             Sense::click_and_drag(),
                         );
+                        // 右上角那个图标是明确的「切回大窗」入口，单独热区、单独反馈
+                        let exp = ui.interact(
+                            expand_rect(rect),
+                            ui.id().with("expand"),
+                            Sense::click(),
+                        );
+                        if exp.clicked() {
+                            action = MiniAction::ShowMain;
+                        }
+                        if exp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                         // FWMON_QA_MINI=1 时打点：分清「事件没到窗口」和「命令发错了」
                         let dbg = std::env::var("FWMON_QA_MINI").ok().as_deref() == Some("1");
                         if resp.drag_started() {
                             if dbg {
-                                eprintln!("mini: drag_started");
+                                let f = ui.ctx().input(|i| i.focused);
+                                eprintln!("mini: drag_started (focused={f})");
                             }
+                            // 先把这个窗口激活（没有焦点的话 StartDrag 会被 egui-winit 丢掉）
+                            ui.ctx()
+                                .send_viewport_cmd(ViewportCommand::Focus);
                             start_drag = true;
                         }
                         if resp.dragged() && dbg {
-                            eprintln!("mini: dragged");
+                            // QA 诊断：拖动时直接搬窗口（X11 下 OuterPosition 有效，Wayland 无效）。
+                            // 窗口能跟着动 = 命令通道正常，问题只在 StartDrag；
+                            // 完全不动 = immediate viewport 的命令压根没被处理，得换 deferred。
+                            let d = ui.ctx().input(|i| i.pointer.delta());
+                            if d != egui::Vec2::ZERO {
+                                if let Some(r) = ui.ctx().input(|i| i.viewport().outer_rect) {
+                                    let p = r.min + d;
+                                    ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(p));
+                                    eprintln!("mini: drag by OuterPosition -> {p:?}");
+                                }
+                            }
                         }
                         if resp.clicked() {
                             if dbg {
@@ -154,15 +226,14 @@ impl MiniWindow {
                             }
                         });
 
-                        paint(ui, rect, d);
+                        paint(ui, rect, d, exp.hovered());
                     });
             },
         );
 
         if start_drag {
-            // 必须指名发给浮窗自己：闭包外的 ctx 是主窗口的，
-            // 直接 send_viewport_cmd 会让主窗口开始被拖动（而它已经最小化了，看起来就是"拖不动"）。
-            ctx.send_viewport_cmd_to(vid(), ViewportCommand::StartDrag);
+            // 不在这里发：留到下一帧，等 Focus 生效（见 pending_drag 的说明）
+            self.pending_drag = true;
         }
 
         self.placed = true;
@@ -170,93 +241,137 @@ impl MiniWindow {
     }
 }
 
+/// 展开图标占的方块（窗口右上角）。绘制与热区必须用同一个算法，
+/// 差一个像素就会「看得到点不着」。
+fn expand_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        pos2(rect.right() - EXPAND, rect.top()),
+        vec2(EXPAND, EXPAND),
+    )
+}
+
+/// 展开图标：中心实心方块 + 四角向外的射线。
+///
+/// 与主窗口那个「外框 + 内实心块」是同一套母题：一个是块被框住（收进火柴盒），
+/// 一个是块要冲出去（放大成大窗）。两个都只用方块与直线，跟项目里其他手绘图标同一支笔。
+fn paint_expand(p: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let half = 2.5;
+    p.rect_filled(
+        Rect::from_center_size(c, vec2(half * 2.0, half * 2.0)),
+        egui::CornerRadius::ZERO,
+        color,
+    );
+    let s = Stroke::new(1.2, color);
+    let inner = 4.5;
+    let outer = rect.width() * 0.42;
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        p.line_segment(
+            [
+                pos2(c.x + dx * inner, c.y + dy * inner),
+                pos2(c.x + dx * outer, c.y + dy * outer),
+            ],
+            s,
+        );
+    }
+}
+
 /// 画内容。全部手绘定宽，避免布局系统在 200px 里算错行高。
-fn paint(ui: &mut egui::Ui, rect: Rect, d: &MiniData) {
+///
+/// 全套等宽字体 + 磷光绿：这块是「终端里的眼睛」，不是主界面的一部分。
+fn paint(ui: &mut egui::Ui, rect: Rect, d: &MiniData, expand_hot: bool) {
     let p = ui.painter();
 
-    // 第一行：上下行两个数（这是浮窗存在的理由，字号最大）
-    let y1 = rect.top() + 8.0;
+    // 第一行：上下行两个数（浮窗存在的理由，字号最大）
+    let y1 = rect.top() + 3.0;
     let mut x = rect.left();
     for (label, value, color) in [
-        ("↑", d.up_bps, theme::ACCENT),
-        ("↓", d.down_bps, theme::OK),
+        ("↑", d.up_bps, mx::UP),
+        ("↓", d.down_bps, mx::DOWN),
     ] {
         p.text(
-            pos2(x, y1),
+            pos2(x, y1 + 1.0),
             Align2::LEFT_TOP,
             label,
-            FontId::proportional(13.0),
+            FontId::monospace(12.0),
             color,
         );
         let text = compact_bps(value);
         p.text(
-            pos2(x + 13.0, y1 - 1.0),
+            pos2(x + 12.0, y1),
             Align2::LEFT_TOP,
             &text,
-            FontId::proportional(17.0),
-            theme::TEXT,
+            FontId::monospace(16.0),
+            mx::PRIMARY,
         );
-        x += 13.0 + text_width(&text, 17.0) + 16.0;
+        x += 12.0 + text_width(&text, 16.0) + 14.0;
     }
 
     // 第二行：最忙的应用 + 它的速率
-    let y2 = rect.top() + 31.0;
+    let y2 = rect.top() + 27.0;
     p.text(
         pos2(rect.left(), y2),
         Align2::LEFT_TOP,
         "最忙",
-        FontId::proportional(9.5),
-        theme::FAINT,
+        FontId::monospace(9.5),
+        mx::SECONDARY,
     );
     if d.top_name.is_empty() || d.top_bps < 1.0 {
         p.text(
             pos2(rect.left() + 23.0, y2),
             Align2::LEFT_TOP,
-            "没有流量",
-            FontId::proportional(10.5),
-            theme::FAINT,
+            "idle",
+            FontId::monospace(10.0),
+            mx::SECONDARY,
         );
     } else {
         let arrow = if d.top_is_down { "↓" } else { "↑" };
         let tail = format!("{arrow}{}", compact_bps(d.top_bps));
-        let tail_w = text_width(&tail, 10.5);
+        let tail_w = text_width(&tail, 10.0);
         let name_room = rect.width() - 23.0 - tail_w - 8.0;
-        let name = fit(&d.top_name, name_room, 10.5);
+        let name = fit(&d.top_name, name_room, 10.0);
         p.text(
             pos2(rect.left() + 23.0, y2),
             Align2::LEFT_TOP,
             &name,
-            FontId::proportional(10.5),
-            theme::TEXT,
+            FontId::monospace(10.0),
+            mx::PRIMARY,
         );
         p.text(
             pos2(rect.right() - tail_w, y2),
             Align2::LEFT_TOP,
             &tail,
-            FontId::proportional(10.5),
-            theme::FAINT,
+            FontId::monospace(10.0),
+            mx::SECONDARY,
         );
     }
 
     // 第三行：近 60 秒曲线 + 拦截数
-    let wave_h = 14.0;
+    let wave_h = 16.0;
     let wave_rect = Rect::from_min_max(
         pos2(rect.left(), rect.bottom() - wave_h),
-        pos2(rect.right() - 42.0, rect.bottom()),
+        pos2(rect.right() - 40.0, rect.bottom() - 1.0),
     );
     sparkline(p, wave_rect, &d.wave);
 
     if d.blocked > 0 {
-        let text = format!("拦 {}", d.blocked);
+        let text = format!("拦{}", d.blocked);
         let w = text_width(&text, 10.0);
         p.text(
-            pos2(rect.right() - w, rect.bottom() - 12.0),
+            pos2(rect.right() - w, rect.bottom() - 13.0),
             Align2::LEFT_TOP,
             &text,
-            FontId::proportional(10.0),
-            theme::WARN,
+            FontId::monospace(10.0),
+            mx::ALERT,
         );
     }
+
+    // 右上角：切回大窗的图标（悬停时提亮到磷光绿）
+    paint_expand(
+        p,
+        expand_rect(rect),
+        if expand_hot { mx::PRIMARY } else { mx::SECONDARY },
+    );
 }
 
 /// 迷你折线：把 0..=1 的序列画成柱子式的细折线。
@@ -274,7 +389,7 @@ fn sparkline(p: &egui::Painter, rect: Rect, wave: &[f32]) {
             rect.left() + step * i as f32,
             rect.bottom() - rect.height() * v.clamp(0.0, 1.0),
         );
-        p.line_segment([prev, cur], Stroke::new(1.0, theme::DIM));
+        p.line_segment([prev, cur], Stroke::new(1.0, mx::WAVE));
         prev = cur;
     }
 }
