@@ -139,9 +139,9 @@ pub struct Sentinel {
     quitting: bool,
     /// QA：到这个时刻自动隐藏一次用户界面（FWMON_QA_HIDE=秒数）
     qa_hide_at: Option<std::time::Instant>,
-    /// QA：`FWMON_QA_MINI=1` 时第一帧就把主窗口收成火柴盒形态，
-    /// 让「进入火柴盒」这条路径不用人去点标题栏按钮也能验。
-    qa_box_pending: bool,
+    /// QA：`FWMON_QA_MINI=1` 时到这个时刻收成火柴盒形态（延后几秒，让窗口先稳定，
+    /// 否则量到的外框还是窗口刚创建时的值）。走的是和标题栏按钮同一条 enter_mini。
+    qa_box_at: Option<std::time::Instant>,
     /// QA：火柴盒形态下到点自动切回大窗（走的是和点图标同一条 leave_mini）
     qa_back_at: Option<std::time::Instant>,
     /// 标题栏左侧的应用图标。第一次画时解码，之后复用同一个纹理。
@@ -164,6 +164,8 @@ pub struct Sentinel {
     mini_mode: bool,
     /// 进火柴盒之前的大窗尺寸，切回来时还原。
     big_size: Option<egui::Vec2>,
+    /// 进火柴盒之前的窗口外框位置：缩小时按它的右下角对齐，弹回时也回到原位。
+    big_outer: Option<egui::Rect>,
     /// 每个应用「最近 60 秒新建了多少连接」的滚动窗口。
     /// 单看一秒抖动太大（一次请求要连 4 个地址就是 4），一分钟窗口才读得出趋势。
     conn_rings: std::collections::HashMap<String, crate::ebpf::ConnRing>,
@@ -333,7 +335,9 @@ impl Sentinel {
             conn_tab: ConnTab::default(),
             tray_rx: None,
             quitting: false,
-            qa_box_pending: qa_box,
+            qa_box_at: qa_box.then(|| {
+                std::time::Instant::now() + std::time::Duration::from_secs(4)
+            }),
             qa_back_at: None,
             qa_hide_at: std::env::var("FWMON_QA_HIDE")
                 .ok()
@@ -358,6 +362,7 @@ impl Sentinel {
             conn_rings: std::collections::HashMap::new(),
             mini_mode: false,
             big_size: None,
+            big_outer: None,
         }
     }
 
@@ -392,7 +397,7 @@ impl Sentinel {
             quitting: false,
             // 测试里不读环境变量：同一份代码要跑出同样的行为
             qa_hide_at: None,
-            qa_box_pending: false,
+            qa_box_at: None,
             qa_back_at: None,
             icon_tex: None,
             up_blink: None,
@@ -407,6 +412,7 @@ impl Sentinel {
             // 测试基线：不是火柴盒形态（大窗）。关窗行为的断言只看这个字段。
             mini_mode: false,
             big_size: None,
+            big_outer: None,
         }
     }
 
@@ -473,9 +479,16 @@ impl Sentinel {
         if self.mini_mode {
             return;
         }
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        self.big_outer = outer;
         self.big_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
         self.mini_mode = true;
-        eprintln!("收进火柴盒：窗口缩到 {}x{}", crate::mini::W, crate::mini::H);
+        eprintln!(
+            "收进火柴盒：缩到 {}x{}，原外框 {:?}",
+            crate::mini::W,
+            crate::mini::H,
+            outer.map(|r| (r.min.x, r.min.y, r.width(), r.height()))
+        );
         // 必须先放宽最小尺寸：启动时 min 是 980×520，不放开缩不到 208×88
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
             crate::mini::W,
@@ -489,6 +502,14 @@ impl Sentinel {
             crate::mini::W,
             crate::mini::H,
         )));
+        // 右下角对齐：缩完把窗口挪到「原外框右下角 − 新尺寸」。
+        // 不动位置的话，合成器会保持左上角，小窗看起来贴在大窗的左上角。
+        // 注意：Wayland 下这条命令会被忽略（协议层没有定位能力），X11 / XWayland 有效。
+        if let Some(r) = outer {
+            let target = egui::pos2(r.max.x - crate::mini::W, r.max.y - crate::mini::H);
+            eprintln!("收进火柴盒：挪到右下角对齐 ({}, {})", target.x, target.y);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
+        }
     }
 
     /// 从火柴盒弹回大窗。
@@ -504,6 +525,10 @@ impl Sentinel {
         )));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(980.0, 520.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        // 弹回原位：小窗贴着右下角，不同时挪回去会变成「大窗出现在右下角」
+        if let Some(r) = self.big_outer {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.min));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
@@ -1837,11 +1862,14 @@ impl eframe::App for Sentinel {
         if let Some(h) = self.helper.as_mut() {
             let _ = h.child.try_wait();
         }
-        if self.qa_box_pending {
-            self.qa_box_pending = false;
-            eprintln!("QA：第一帧收成火柴盒形态");
-            self.enter_mini(ui.ctx());
-            self.qa_back_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        if let Some(at) = self.qa_box_at {
+            if std::time::Instant::now() >= at {
+                self.qa_box_at = None;
+                eprintln!("QA：到点收成火柴盒形态");
+                self.enter_mini(ui.ctx());
+                self.qa_back_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+            }
         }
         self.handle_tray(ui.ctx());
 
