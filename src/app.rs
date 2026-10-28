@@ -504,12 +504,23 @@ impl Sentinel {
         )));
         // 右下角对齐：缩完把窗口挪到「原外框右下角 − 新尺寸」。
         // 不动位置的话，合成器会保持左上角，小窗看起来贴在大窗的左上角。
-        // 注意：Wayland 下这条命令会被忽略（协议层没有定位能力），X11 / XWayland 有效。
-        if let Some(r) = outer {
-            let target = egui::pos2(r.max.x - crate::mini::W, r.max.y - crate::mini::H);
-            eprintln!("收进火柴盒：挪到右下角对齐 ({}, {})", target.x, target.y);
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
-        }
+        //
+        // `outer_rect` 可能拿不到（X11 下窗口在移动过之前不报位置），这时按屏幕右下角兜底——
+        // 总之不能原地缩小，那样用户看到的永远是"缩到了左上"。
+        let target = match outer {
+            Some(r) => egui::pos2(r.max.x - crate::mini::W, r.max.y - crate::mini::H),
+            None => {
+                let mon = ctx.input(|i| {
+                    i.viewport()
+                        .monitor_size
+                        .unwrap_or_else(|| egui::vec2(1920.0, 1080.0))
+                });
+                eprintln!("收进火柴盒：拿不到窗口位置，按屏幕右下角兜底");
+                egui::pos2(mon.x - crate::mini::W - 22.0, mon.y - crate::mini::H - 22.0)
+            }
+        };
+        eprintln!("收进火柴盒：挪到 ({}, {})", target.x, target.y);
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
     }
 
     /// 从火柴盒弹回大窗。
