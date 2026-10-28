@@ -38,6 +38,10 @@ mod mx {
     pub const DOWN: Color32 = Color32::from_rgb(0x00, 0xe0, 0x5a);
     /// 拦截数：整套绿里唯一的警示色
     pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x4d, 0x4d);
+    /// 波形区的底：比窗口底色更绿一档，像示波器/雷达的荧光屏
+    pub const WAVE_BG: Color32 = Color32::from_rgb(0x0b, 0x24, 0x12);
+    /// 网格：纯黑，压在深绿上就是雷达盘的刻度
+    pub const GRID: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
 }
 
 pub use mx::{BG as MINI_BG, BORDER as MINI_BORDER};
@@ -240,6 +244,33 @@ pub fn paint(
         pos2(rect.left(), sep_y + 3.0),
         pos2(rect.right(), rect.bottom() - 1.0),
     );
+    // 雷达盘：深绿底 + 黑色刻度网格，波形压在最上层
+    p.rect_filled(wave_rect, egui::CornerRadius::ZERO, mx::WAVE_BG);
+    let grid = Stroke::new(1.0, mx::GRID);
+    // 竖刻度 8 格
+    for i in 1..8 {
+        let x = wave_rect.left() + wave_rect.width() * i as f32 / 8.0;
+        p.line_segment(
+            [pos2(x, wave_rect.top()), pos2(x, wave_rect.bottom())],
+            grid,
+        );
+    }
+    // 横刻度 3 格
+    for i in 1..3 {
+        let y = wave_rect.top() + wave_rect.height() * i as f32 / 3.0;
+        p.line_segment(
+            [pos2(wave_rect.left(), y), pos2(wave_rect.right(), y)],
+            grid,
+        );
+    }
+    // 盘边
+    p.rect_stroke(
+        wave_rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.0, mx::BORDER),
+        egui::StrokeKind::Inside,
+    );
+
     sparkline(p, wave_rect, &d.wave_down, mx::DOWN);
     sparkline(p, wave_rect, &d.wave_up, mx::UP);
 
