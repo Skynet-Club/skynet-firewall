@@ -9,6 +9,7 @@ pub mod app;
 pub mod ebpf;
 pub mod guard;
 pub mod ledger;
+pub mod mini;
 pub mod model;
 pub mod netname;
 pub mod platform;

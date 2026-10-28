@@ -155,6 +155,8 @@ pub struct Sentinel {
     level_hint_at: Option<std::time::Instant>,
     /// QA：钉住档位时让那句说明一直显示，静态截图才截得到。
     qa_hold_hint: bool,
+    /// 右下角的火柴盒浮窗（独立 viewport，主窗口收起也活着）。
+    mini: crate::mini::MiniWindow,
     /// 每个应用「最近 60 秒新建了多少连接」的滚动窗口。
     /// 单看一秒抖动太大（一次请求要连 4 个地址就是 4），一分钟窗口才读得出趋势。
     conn_rings: std::collections::HashMap<String, crate::ebpf::ConnRing>,
@@ -343,6 +345,7 @@ impl Sentinel {
             level_hint_at: qa_level.map(|_| std::time::Instant::now()),
             qa_hold_hint: qa_level.is_some(),
             conn_rings: std::collections::HashMap::new(),
+            mini: crate::mini::MiniWindow::default(),
         }
     }
 
@@ -387,6 +390,7 @@ impl Sentinel {
             level_hint_at: None,
             qa_hold_hint: false,
             conn_rings: std::collections::HashMap::new(),
+            mini: crate::mini::MiniWindow::default(),
         }
     }
 
@@ -398,14 +402,71 @@ impl Sentinel {
     /// 关窗口该干什么。有托盘就收进去，没托盘只能退出——
     /// 否则用户关了窗口却找不到任何入口回来。
     fn close_action(&self) -> CloseAction {
-        if self.quitting || self.tray_rx.is_none() {
+        // 浮窗在的时候，关主窗口**一律**只是收起。
+        //
+        // 原来的判断是「没有托盘就当成真退出」——在浮窗出现之前这是对的（没托盘就没办法把窗口叫回来）。
+        // 但浮窗本身就是「哨兵还在跑」的可见证据，此时点 × 却把整个防护关掉，等于骗人。
+        // 真要退出：浮窗右键 →「退出天网哨兵」，或托盘菜单，或 Ctrl+Q。
+        if self.quitting {
             CloseAction::Exit
-        } else {
+        } else if self.tray_rx.is_some() || self.mini.visible {
             CloseAction::Hide
+        } else {
+            CloseAction::Exit
         }
     }
 
     /// 处理托盘菜单与「第二个实例叫你」的信号。
+    /// 右下角的火柴盒浮窗。
+    ///
+    /// 数据都从已有状态里取：`self.total` 是全机波形（每秒一个点），`self.snap.apps` 是当前应用。
+    /// 浮窗自己不算账，也不碰快照——它只负责把这三件事画出来：多少、谁、拦了几个。
+    fn show_mini(&mut self, ctx: &egui::Context) {
+        let up_now = self.total.up.last().copied().unwrap_or(0.0);
+        let down_now = self.total.down.last().copied().unwrap_or(0.0);
+        // 最忙的那个：只看真的在传的（≥1 B/s），否则 30 个应用里会挑出个 0.4 B/s 的当"最忙"
+        let top = self
+            .snap
+            .apps
+            .iter()
+            .filter(|a| a.bps() >= 1.0)
+            .max_by(|a, b| a.bps().total_cmp(&b.bps()));
+        let sums: Vec<f64> = self
+            .total
+            .up
+            .iter()
+            .zip(self.total.down.iter())
+            .map(|(u, d)| u + d)
+            .collect();
+        let data = crate::mini::MiniData {
+            up_bps: up_now,
+            down_bps: down_now,
+            top_name: top.map(|a| a.name.clone()).unwrap_or_default(),
+            top_bps: top.map(|a| a.bps()).unwrap_or(0.0),
+            top_is_down: top.map(|a| a.down_bps >= a.up_bps).unwrap_or(true),
+            wave: crate::mini::normalize(&sums),
+            blocked: self.snap.rule_count as u64,
+        };
+        match self.mini.show(ctx, &data) {
+            crate::mini::MiniAction::None => {}
+            crate::mini::MiniAction::ShowMain => {
+                // 从托盘/最小化状态里叫回来：先显示、取消最小化、再给焦点
+                for cmd in [
+                    egui::ViewportCommand::Visible(true),
+                    egui::ViewportCommand::Minimized(false),
+                    egui::ViewportCommand::Focus,
+                ] {
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, cmd);
+                }
+            }
+            crate::mini::MiniAction::Hide => self.mini.visible = false,
+            crate::mini::MiniAction::Quit => {
+                self.shutdown();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     fn handle_tray(&mut self, ctx: &egui::Context) {
         use crate::tray::TrayCmd;
 
@@ -1658,8 +1719,11 @@ impl Sentinel {
 /// 所以以前发 Visible(false) 在 GNOME/Wayland 上什么都不会发生 ——「点 × 没反应」就是这个。
 /// X11 上 Visible(false) 仍然有效，两条都发。
 fn hide_to_tray(ctx: &egui::Context) {
+    // 只最小化、不 Visible(false)：
+    // 真的 unmapped 之后 egui 就不再驱动这一帧的渲染，挂在它下面的浮窗会冻在最后一帧
+    // （数字停住比不显示更误导——用户会以为真的没流量）。
+    // 最小化时窗口系统会把它收起来，但主 viewport 仍算「存在」，浮窗能继续刷新。
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
 }
 
 impl eframe::App for Sentinel {
@@ -1670,6 +1734,8 @@ impl eframe::App for Sentinel {
             let _ = h.child.try_wait();
         }
         self.handle_tray(ui.ctx());
+        // 右下角火柴盒浮窗：独立 viewport，主窗口收进托盘时它还在
+        self.show_mini(ui.ctx());
 
         // 关窗口分两种：
         //   托盘菜单「退出」→ 摘规则、退 helper、真退出
@@ -2713,14 +2779,27 @@ mod tests {
         assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
     }
 
-    /// 关窗口的行为：有托盘收进去，没托盘只能退出。
-    /// 这条判错了就是「关了窗口再也找不到」或者「想常驻却退出了」。
+    /// 关窗口的行为。这条判错了就是「关了窗口再也找不到」或者「想常驻却退出了」。
+    ///
+    /// 三种情况：
+    ///   有托盘            → 收进托盘
+    ///   没托盘但有浮窗    → 也只收起（浮窗就是「还在跑」的证据，不能骗人）
+    ///   都没              → 只能真退出（否则没办法把窗口叫回来）
     #[test]
-    fn close_hides_only_when_a_tray_exists() {
+    fn close_hides_when_tray_or_floating_window_exists() {
         let mut app = Sentinel::for_test(Snapshot::default());
         app.tray_rx = None;
-        assert_eq!(app.close_action(), CloseAction::Exit, "没托盘时必须退出");
+        assert_eq!(
+            app.close_action(),
+            CloseAction::Hide,
+            "浮窗还在时关窗口只该收起——不然用户以为关了界面，防护却没了"
+        );
 
+        // 把浮窗也隐藏掉，此时确实没有任何入口了，才允许「关掉即退出」
+        app.mini.visible = false;
+        assert_eq!(app.close_action(), CloseAction::Exit, "既没托盘也没浮窗才退出");
+
+        // 有托盘（浮窗隐藏着也一样收进去）
         let (_tx, rx) = std::sync::mpsc::channel();
         app.tray_rx = Some(rx);
         assert_eq!(app.close_action(), CloseAction::Hide, "有托盘时应收进去");

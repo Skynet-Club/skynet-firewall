@@ -36,8 +36,18 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = Sentinel::new(cc);
-            // 托盘拿着 ctx：点菜单自己叫醒界面，不靠常驻心跳
+            // 托盘拿着 ctx：点菜单自己叫醒界面
             app.attach_tray(fwcore::tray::start(cc.egui_ctx.clone()));
+            // 但托盘叫不醒「主窗口已经收起」时的浮窗：没有数据事件就没有重绘，
+            // 浮窗会停在最后一帧——显示着几分钟前的数字，比不显示更误导。
+            // 所以留一个 1Hz 心跳。代价是窗口全收起时每秒一次 208x88 的重绘。
+            {
+                let ctx = cc.egui_ctx.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    ctx.request_repaint();
+                });
+            }
             Ok(Box::new(app))
         }),
     );
