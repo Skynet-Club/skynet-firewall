@@ -269,8 +269,10 @@ pub fn paint(
         egui::StrokeKind::Inside,
     );
 
-    sparkline(p, wave_rect, &d.wave_down, mx::DOWN);
-    sparkline(p, wave_rect, &d.wave_up, mx::UP);
+    // 波形在盘内再缩 3px：贴到边框上会压住盘边，峰值也看不出"到顶了没有"
+    let plot = wave_rect.shrink(3.0);
+    sparkline(p, plot, &d.wave_down, mx::DOWN);
+    sparkline(p, plot, &d.wave_up, mx::UP);
 
     // 右上角两个图标：左「弹回大窗」、右「钉住置顶」
     paint_expand(
