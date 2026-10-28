@@ -139,6 +139,11 @@ pub struct Sentinel {
     quitting: bool,
     /// QA：到这个时刻自动隐藏一次用户界面（FWMON_QA_HIDE=秒数）
     qa_hide_at: Option<std::time::Instant>,
+    /// QA：`FWMON_QA_MINI=1` 时第一帧就把主窗口收成火柴盒形态，
+    /// 让「进入火柴盒」这条路径不用人去点标题栏按钮也能验。
+    qa_box_pending: bool,
+    /// QA：火柴盒形态下到点自动切回大窗（走的是和点图标同一条 leave_mini）
+    qa_back_at: Option<std::time::Instant>,
     /// 标题栏左侧的应用图标。第一次画时解码，之后复用同一个纹理。
     icon_tex: Option<egui::TextureHandle>,
     /// 上行灯 / 下行灯最近一次「看到数据」的时刻。None = 这段时间没动过。
@@ -155,8 +160,10 @@ pub struct Sentinel {
     level_hint_at: Option<std::time::Instant>,
     /// QA：钉住档位时让那句说明一直显示，静态截图才截得到。
     qa_hold_hint: bool,
-    /// 右下角的火柴盒浮窗（独立 viewport，主窗口收起也活着）。
-    mini: crate::mini::MiniWindow,
+    /// 当前是不是火柴盒形态（同一个窗口缩到 208×88）。
+    mini_mode: bool,
+    /// 进火柴盒之前的大窗尺寸，切回来时还原。
+    big_size: Option<egui::Vec2>,
     /// 每个应用「最近 60 秒新建了多少连接」的滚动窗口。
     /// 单看一秒抖动太大（一次请求要连 4 个地址就是 4），一分钟窗口才读得出趋势。
     conn_rings: std::collections::HashMap<String, crate::ebpf::ConnRing>,
@@ -272,6 +279,8 @@ impl Sentinel {
         let pinned = std::env::var("FWMON_SELECT").ok().filter(|s| !s.is_empty());
         // QA：FWMON_QA_LEVEL=low|medium|high 把底栏滑块钉在某一档并显示它的说明。
         // 静态截图才核得了（拖动是活的）。只改显示，不动内核规则。
+        // QA：FWMON_QA_MINI=1 时开局就是火柴盒形态（用来验证切换，不用人点按钮）
+        let qa_box = std::env::var("FWMON_QA_MINI").ok().as_deref() == Some("1");
         let qa_level = match std::env::var("FWMON_QA_LEVEL").ok().as_deref() {
             Some("low") => Some(SecurityLevel::Low),
             Some("high") => Some(SecurityLevel::High),
@@ -324,6 +333,8 @@ impl Sentinel {
             conn_tab: ConnTab::default(),
             tray_rx: None,
             quitting: false,
+            qa_box_pending: qa_box,
+            qa_back_at: None,
             qa_hide_at: std::env::var("FWMON_QA_HIDE")
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
@@ -345,11 +356,8 @@ impl Sentinel {
             level_hint_at: qa_level.map(|_| std::time::Instant::now()),
             qa_hold_hint: qa_level.is_some(),
             conn_rings: std::collections::HashMap::new(),
-            mini: {
-                let mut m = crate::mini::MiniWindow::default();
-                m.visible = crate::mini::MiniWindow::shown_at_start();
-                m
-            },
+            mini_mode: false,
+            big_size: None,
         }
     }
 
@@ -384,6 +392,8 @@ impl Sentinel {
             quitting: false,
             // 测试里不读环境变量：同一份代码要跑出同样的行为
             qa_hide_at: None,
+            qa_box_pending: false,
+            qa_back_at: None,
             icon_tex: None,
             up_blink: None,
             down_blink: None,
@@ -394,12 +404,9 @@ impl Sentinel {
             level_hint_at: None,
             qa_hold_hint: false,
             conn_rings: std::collections::HashMap::new(),
-            // 测试基线：浮窗在。这样关窗行为的断言不依赖机器上的环境变量。
-            mini: {
-                let mut m = crate::mini::MiniWindow::default();
-                m.visible = true;
-                m
-            },
+            // 测试基线：不是火柴盒形态（大窗）。关窗行为的断言只看这个字段。
+            mini_mode: false,
+            big_size: None,
         }
     }
 
@@ -418,7 +425,7 @@ impl Sentinel {
         // 真要退出：浮窗右键 →「退出天网哨兵」，或托盘菜单，或 Ctrl+Q。
         if self.quitting {
             CloseAction::Exit
-        } else if self.tray_rx.is_some() || self.mini.visible {
+        } else if self.tray_rx.is_some() || self.mini_mode {
             CloseAction::Hide
         } else {
             CloseAction::Exit
@@ -426,14 +433,11 @@ impl Sentinel {
     }
 
     /// 处理托盘菜单与「第二个实例叫你」的信号。
-    /// 右下角的火柴盒浮窗。
-    ///
-    /// 数据都从已有状态里取：`self.total` 是全机波形（每秒一个点），`self.snap.apps` 是当前应用。
-    /// 浮窗自己不算账，也不碰快照——它只负责把这三件事画出来：多少、谁、拦了几个。
-    fn show_mini(&mut self, ctx: &egui::Context) {
+    /// 火柴盒要显示的数据。全部从已有状态取：`self.total` 是全机波形，`self.snap.apps` 是当前应用。
+    fn mini_data(&self) -> crate::mini::MiniData {
         let up_now = self.total.up.last().copied().unwrap_or(0.0);
         let down_now = self.total.down.last().copied().unwrap_or(0.0);
-        // 最忙的那个：只看真的在传的（≥1 B/s），否则 30 个应用里会挑出个 0.4 B/s 的当"最忙"
+        // 最忙那个只看真在传的（≥1 B/s），否则 30 个应用里会挑出个 0.4 B/s 的当"最忙"
         let top = self
             .snap
             .apps
@@ -447,7 +451,7 @@ impl Sentinel {
             .zip(self.total.down.iter())
             .map(|(u, d)| u + d)
             .collect();
-        let data = crate::mini::MiniData {
+        crate::mini::MiniData {
             up_bps: up_now,
             down_bps: down_now,
             top_name: top.map(|a| a.name.clone()).unwrap_or_default(),
@@ -455,24 +459,98 @@ impl Sentinel {
             top_is_down: top.map(|a| a.down_bps >= a.up_bps).unwrap_or(true),
             wave: crate::mini::normalize(&sums),
             blocked: self.snap.rule_count as u64,
-        };
-        match self.mini.show(ctx, &data) {
-            crate::mini::MiniAction::None => {}
-            // 两种显示模式互斥：从火柴盒切回大窗，浮窗同时收起来
-            crate::mini::MiniAction::ShowMain | crate::mini::MiniAction::Hide => {
-                self.mini.visible = false;
-                for cmd in [
-                    egui::ViewportCommand::Visible(true),
-                    egui::ViewportCommand::Minimized(false),
-                    egui::ViewportCommand::Focus,
-                ] {
-                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, cmd);
+        }
+    }
+
+    /// 收成火柴盒：**同一个窗口**缩到 208×88。
+    ///
+    /// 为什么不用第二个窗口（三条都是踩出来的）：
+    /// - Wayland 下独立窗口不能定位、不能置顶（协议层没有这两个能力），会被任何原生窗口盖住；
+    /// - egui + wgpu 在多 viewport 下字体图集会越界，直接 panic；
+    /// - 独立窗口的 `Minimized(false)` 还原不可靠，切回大窗时可能只剩空白。
+    /// 缩放同一个窗口之后，这三个问题一起消失——窗口尺寸在 Wayland 是允许改的。
+    fn enter_mini(&mut self, ctx: &egui::Context) {
+        if self.mini_mode {
+            return;
+        }
+        self.big_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+        self.mini_mode = true;
+        eprintln!("收进火柴盒：窗口缩到 {}x{}", crate::mini::W, crate::mini::H);
+        // 必须先放宽最小尺寸：启动时 min 是 980×520，不放开缩不到 208×88
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+            crate::mini::W,
+            crate::mini::H,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+            crate::mini::W,
+            crate::mini::H,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            crate::mini::W,
+            crate::mini::H,
+        )));
+    }
+
+    /// 从火柴盒弹回大窗。
+    fn leave_mini(&mut self, ctx: &egui::Context) {
+        if !self.mini_mode {
+            return;
+        }
+        self.mini_mode = false;
+        let size = self.big_size.unwrap_or(egui::vec2(1180.0, 720.0));
+        eprintln!("弹回大窗：窗口还原到 {}x{}", size.x, size.y);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+            10000.0, 10000.0,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(980.0, 520.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// 火柴盒形态下的一帧：只画那三行。
+    fn draw_mini(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let data = self.mini_data();
+        let mut back = false;
+        egui::CentralPanel::no_frame()
+            .frame(
+                Frame::NONE
+                    .fill(crate::mini::MINI_BG)
+                    .stroke(Stroke::new(1.0, crate::mini::MINI_BORDER)),
+            )
+            .show(ui, |ui| {
+                let full = ui.max_rect();
+                let rect = full.shrink(9.0);
+                // 无边框小窗没有标题栏，整块都可拖
+                let drag = ui.interact(
+                    full,
+                    ui.id().with("mini_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-            }
-            crate::mini::MiniAction::Quit => {
-                self.shutdown();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+                let exp = ui.interact(
+                    crate::mini::expand_rect(rect),
+                    ui.id().with("expand"),
+                    Sense::click(),
+                );
+                if exp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if exp.clicked() {
+                    eprintln!("火柴盒：点了右上角的展开图标");
+                    back = true;
+                }
+                // 键盘兜底：小窗有焦点时按 Esc 也能回去
+                if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                    eprintln!("火柴盒：按了 Esc");
+                    back = true;
+                }
+                crate::mini::paint(ui, rect, &data, exp.hovered());
+            });
+        if back {
+            self.leave_mini(&ctx);
         }
     }
 
@@ -525,6 +603,19 @@ impl Sentinel {
         self.pump(&ctx);
         self.expire_blink();
         self.try_reconnect();
+        // QA：到点自动切回，验证「火柴盒 → 大窗」这条路径
+        if let Some(at) = self.qa_back_at {
+            if std::time::Instant::now() >= at {
+                self.qa_back_at = None;
+                eprintln!("QA：到点自动切回大窗");
+                self.leave_mini(&ctx);
+            }
+        }
+        // 火柴盒形态：只画那三行，其余区块一律不画
+        if self.mini_mode {
+            self.draw_mini(ui);
+            return;
+        }
         self.handle_keys(ui);
         self.title_bar(ui);
         self.top_bar(ui);
@@ -965,8 +1056,7 @@ impl Sentinel {
                         }
                         // 最小化的左边：切到火柴盒模式（两种显示互斥）
                         if win_button(ui, WinBtn::Mini) {
-                            self.mini.visible = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            self.enter_mini(&ctx);
                         }
                     });
                 });
@@ -1747,9 +1837,14 @@ impl eframe::App for Sentinel {
         if let Some(h) = self.helper.as_mut() {
             let _ = h.child.try_wait();
         }
+        if self.qa_box_pending {
+            self.qa_box_pending = false;
+            eprintln!("QA：第一帧收成火柴盒形态");
+            self.enter_mini(ui.ctx());
+            self.qa_back_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        }
         self.handle_tray(ui.ctx());
-        // 右下角火柴盒浮窗：独立 viewport，主窗口收进托盘时它还在
-        self.show_mini(ui.ctx());
+
 
         // 关窗口分两种：
         //   托盘菜单「退出」→ 摘规则、退 helper、真退出
@@ -1760,7 +1855,13 @@ impl eframe::App for Sentinel {
                 CloseAction::Hide => {
                     // 吃掉这次关闭请求，改成隐藏
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    hide_to_tray(ui.ctx());
+                    if self.mini_mode {
+                        // 火柴盒形态下收到关窗：回大窗。
+                        // 去"最小化"会把 208×88 的小窗也收起来，用户就没有任何入口了。
+                        self.leave_mini(ui.ctx());
+                    } else {
+                        hide_to_tray(ui.ctx());
+                    }
                 }
             }
         }
@@ -2822,20 +2923,26 @@ mod tests {
     ///   没托盘但有浮窗    → 也只收起（浮窗就是「还在跑」的证据，不能骗人）
     ///   都没              → 只能真退出（否则没办法把窗口叫回来）
     #[test]
-    fn close_hides_when_tray_or_floating_window_exists() {
+    fn close_hides_when_tray_or_mini_mode_exists() {
         let mut app = Sentinel::for_test(Snapshot::default());
         app.tray_rx = None;
+        // 无托盘、大窗形态：没有任何常驻入口 → 只能退出
+        assert_eq!(
+            app.close_action(),
+            CloseAction::Exit,
+            "既没托盘也不是火柴盒，关掉就再也叫不回来了"
+        );
+
+        // 火柴盒形态：关窗只收起（实际走的是"回大窗"那条分支）
+        app.mini_mode = true;
         assert_eq!(
             app.close_action(),
             CloseAction::Hide,
-            "浮窗还在时关窗口只该收起——不然用户以为关了界面，防护却没了"
+            "小窗还在时不能把整个防护关掉"
         );
+        app.mini_mode = false;
 
-        // 把浮窗也隐藏掉，此时确实没有任何入口了，才允许「关掉即退出」
-        app.mini.visible = false;
-        assert_eq!(app.close_action(), CloseAction::Exit, "既没托盘也没浮窗才退出");
-
-        // 有托盘（浮窗隐藏着也一样收进去）
+        // 有托盘（大窗形态也一样收进去）
         let (_tx, rx) = std::sync::mpsc::channel();
         app.tray_rx = Some(rx);
         assert_eq!(app.close_action(), CloseAction::Hide, "有托盘时应收进去");

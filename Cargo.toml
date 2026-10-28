@@ -1,6 +1,6 @@
 [package]
 name = "skynet-firewall"
-version = "1.0.55"
+version = "1.0.56"
 edition = "2021"
 license = "MIT"
 description = "天网哨兵 — 联网进程观测与按应用拦截"
@@ -18,7 +18,16 @@ name = "fwhelper"
 path = "src/bin/fwhelper.rs"
 
 [dependencies]
-eframe = "0.36"
+# 用 glow（OpenGL）而不是 eframe 默认的 wgpu：
+# wgpu 后端在多 viewport（主窗 + 火柴盒）下会报字体图集越界并 panic
+# （Queue::write_texture 写到 Y 26..49，目标纹理只有 32 高）。
+eframe = { version = "0.36", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
 egui = "0.36"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

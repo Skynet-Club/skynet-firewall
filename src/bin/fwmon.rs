@@ -18,6 +18,8 @@ fn main() -> eframe::Result {
 
 
     let options = eframe::NativeOptions {
+        // 显式指定 glow：默认（wgpu）在多 viewport 下会 panic（字体图集越界）
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 720.0])
             .with_min_inner_size([980.0, 520.0])
