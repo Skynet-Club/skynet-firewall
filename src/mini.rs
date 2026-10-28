@@ -244,24 +244,22 @@ pub fn paint(
         pos2(rect.left(), sep_y + 3.0),
         pos2(rect.right(), rect.bottom() - 1.0),
     );
-    // 雷达盘：深绿底 + 黑色刻度网格，波形压在最上层
+    // 雷达盘：深绿底 + 细密黑网格（每 3px 一格），波形压在最上层。
+    //
+    // 密度是"3×3 的小格"：格子约 3×3 逻辑像素。这是示波器/雷达盘那种细网纹的感觉，
+    // 不再是大格子刻度——格子大了像表格，小了才像屏幕。
     p.rect_filled(wave_rect, egui::CornerRadius::ZERO, mx::WAVE_BG);
     let grid = Stroke::new(1.0, mx::GRID);
-    // 竖刻度 8 格
-    for i in 1..8 {
-        let x = wave_rect.left() + wave_rect.width() * i as f32 / 8.0;
-        p.line_segment(
-            [pos2(x, wave_rect.top()), pos2(x, wave_rect.bottom())],
-            grid,
-        );
+    let step = 3.0;
+    let mut x = wave_rect.left() + step;
+    while x < wave_rect.right() - 0.5 {
+        p.line_segment([pos2(x, wave_rect.top()), pos2(x, wave_rect.bottom())], grid);
+        x += step;
     }
-    // 横刻度 3 格
-    for i in 1..3 {
-        let y = wave_rect.top() + wave_rect.height() * i as f32 / 3.0;
-        p.line_segment(
-            [pos2(wave_rect.left(), y), pos2(wave_rect.right(), y)],
-            grid,
-        );
+    let mut y = wave_rect.top() + step;
+    while y < wave_rect.bottom() - 0.5 {
+        p.line_segment([pos2(wave_rect.left(), y), pos2(wave_rect.right(), y)], grid);
+        y += step;
     }
     // 盘边
     p.rect_stroke(
