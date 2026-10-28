@@ -128,14 +128,16 @@ pub fn paint_pin(p: &Painter, rect: Rect, color: egui::Color32, pinned: bool) {
 /// 一个是块向四角扩出去（弹回大窗）。两个都只用方块与直线。
 pub fn paint_expand(p: &Painter, rect: Rect, color: egui::Color32) {
     let c = rect.center();
+    // 视觉尺寸要与图钉对齐：图钉整体跨度约 10px，这里原来射线伸到 0.42×18 ≈ 15px，
+    // 两个图标并排时一大一小很扎眼。缩到 0.30×18 ≈ 5.4 的半径，跨度约 11px。
     p.rect_filled(
-        Rect::from_center_size(c, vec2(5.0, 5.0)),
+        Rect::from_center_size(c, vec2(4.0, 4.0)),
         egui::CornerRadius::ZERO,
         color,
     );
     let s = Stroke::new(1.2, color);
-    let inner = 4.5;
-    let outer = rect.width() * 0.42;
+    let inner = 3.2;
+    let outer = rect.width() * 0.30;
     for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
         p.line_segment(
             [
