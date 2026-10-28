@@ -21,6 +21,12 @@ const EDGE: f32 = 22.0;
 
 const VIEWPORT: &str = "sentinel-mini";
 
+/// 浮窗自己的 viewport id。拖动、聚焦这类命令必须发给它，
+/// 发给默认的 ctx 会落到主窗口上——按钮点了没反应就是这么来的。
+fn vid() -> ViewportId {
+    ViewportId::from_hash_of(VIEWPORT)
+}
+
 /// 浮窗要显示的那几个数。由主界面每帧算好交进来，浮窗自己不去碰快照。
 #[derive(Clone, Debug, Default)]
 pub struct MiniData {
@@ -93,7 +99,7 @@ impl MiniWindow {
         }
 
         ctx.show_viewport_immediate(
-            ViewportId::from_hash_of(VIEWPORT),
+            vid(),
             builder,
             |ctx, _class| {
                 // Frame 只能套在 Ui 上；在 viewport 闭包里拿到的是 &Context，
@@ -103,20 +109,33 @@ impl MiniWindow {
                         Frame::NONE
                             .fill(theme::BG)
                             .stroke(Stroke::new(1.0, theme::SEP))
-                            .inner_margin(egui::Margin::same(9)),
+                            .inner_margin(egui::Margin::ZERO),
                     )
                     .show(ctx, |ui| {
-                        let rect = ui.max_rect();
+                        // 整窗都是拖动/点击区（含边缘那 9px），内容再往里缩
+                        let full = ui.max_rect();
+                        let rect = full.shrink(9.0);
                         // 整块都是可拖可点的：无边框窗口没有标题栏，只能自己给
                         let resp = ui.interact(
-                            rect,
+                            full,
                             ui.id().with("drag"),
                             Sense::click_and_drag(),
                         );
+                        // FWMON_QA_MINI=1 时打点：分清「事件没到窗口」和「命令发错了」
+                        let dbg = std::env::var("FWMON_QA_MINI").ok().as_deref() == Some("1");
                         if resp.drag_started() {
+                            if dbg {
+                                eprintln!("mini: drag_started");
+                            }
                             start_drag = true;
                         }
+                        if resp.dragged() && dbg {
+                            eprintln!("mini: dragged");
+                        }
                         if resp.clicked() {
+                            if dbg {
+                                eprintln!("mini: clicked");
+                            }
                             action = MiniAction::ShowMain;
                         }
                         resp.context_menu(|ui| {
@@ -141,7 +160,9 @@ impl MiniWindow {
         );
 
         if start_drag {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            // 必须指名发给浮窗自己：闭包外的 ctx 是主窗口的，
+            // 直接 send_viewport_cmd 会让主窗口开始被拖动（而它已经最小化了，看起来就是"拖不动"）。
+            ctx.send_viewport_cmd_to(vid(), ViewportCommand::StartDrag);
         }
 
         self.placed = true;
