@@ -42,6 +42,8 @@ mod mx {
     pub const WAVE_BG: Color32 = Color32::from_rgb(0x0b, 0x24, 0x12);
     /// 网格：纯黑，压在深绿上就是雷达盘的刻度
     pub const GRID: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+    /// 上行 / 下行之间的竖分隔线：深绿，比盘边亮一档才看得出是分组
+    pub const DIVIDER: Color32 = Color32::from_rgb(0x2f, 0x6b, 0x3d);
 }
 
 pub use mx::{BG as MINI_BG, BORDER as MINI_BORDER};
@@ -63,6 +65,11 @@ pub struct MiniData {
     /// 生效中的拦截规则数
     pub blocked: u64,
 }
+
+/// 第一行两列的固定偏移（相对内容区左边缘）。绘制与测试共用同一组数，
+/// 改这里就等于改「数字在哪」，不会出现测试和实际各说各话。
+pub const SEP_DX: f32 = 86.0;
+pub const DOWN_DX: f32 = SEP_DX + 9.0;
 
 /// 图钉占的方块（贴最右缘）。
 pub fn pin_rect(rect: Rect) -> Rect {
@@ -151,10 +158,18 @@ pub fn paint(
 ) {
     let p = ui.painter();
 
-    // 第一行：上下行两个数（这块存在的理由，字号最大）
+    // 第一行：上行 / 下行两组数。
+    //
+    // 两组的起点**各自写死**，中间一条竖线分开。原来第二组的 x 是跟着第一组的宽度累加出来的，
+    // 所以「200B」变成「1.8M」时整组会往右窜——两秒就跳一次，读不下去。
+    // 数字本身是左对齐（跟着箭头长），最多 6 个字符（如 999.9K），不会越过竖线。
     let y1 = rect.top() + 2.0;
-    let mut x = rect.left();
-    for (label, value, color) in [("↑", d.up_bps, mx::UP), ("↓", d.down_bps, mx::DOWN)] {
+    let sep_x = rect.left() + SEP_DX;
+    let down_x = rect.left() + DOWN_DX;
+    for (x, label, value, color) in [
+        (rect.left(), "↑", d.up_bps, mx::UP),
+        (down_x, "↓", d.down_bps, mx::DOWN),
+    ] {
         p.text(
             pos2(x, y1 + 1.0),
             Align2::LEFT_TOP,
@@ -162,16 +177,19 @@ pub fn paint(
             FontId::monospace(12.0),
             color,
         );
-        let text = compact_bps(value);
         p.text(
             pos2(x + 12.0, y1),
             Align2::LEFT_TOP,
-            &text,
+            &compact_bps(value),
             FontId::monospace(16.0),
             mx::PRIMARY,
         );
-        x += 12.0 + text_width(&text, 16.0) + 14.0;
     }
+    // 竖分隔线：只在这两行数字的高度内，不碰下面的内容
+    p.line_segment(
+        [pos2(sep_x, y1 + 3.0), pos2(sep_x, y1 + 21.0)],
+        Stroke::new(1.0, mx::DIVIDER),
+    );
 
     // 第二行：最忙的应用 + 它的速率
     let y2 = rect.top() + 24.0;
@@ -422,6 +440,21 @@ mod tests {
         // 全在上行时，下行应该是零线
         let (u, d) = normalize_pair(&[50.0], &[0.0]);
         assert_eq!((u, d), (vec![1.0], vec![0.0]));
+    }
+
+    /// 两列位置是常量，不随数值宽度变化——「数字窜动」的反面就是这条断言。
+    #[test]
+    fn value_columns_ignore_the_number_width() {
+        // 最长会出现的数值（"999.9K" 六个字符）加上箭头，必须还在竖线左边
+        for v in [0.0, 999.0, 1234.0, 999_900.0, 9_900_000.0] {
+            let w = 12.0 + text_width(&compact_bps(v), 16.0);
+            assert!(
+                w < SEP_DX,
+                "{v} 的显示宽度 {w} 越过了竖线 {SEP_DX}，两列会打架"
+            );
+        }
+        // 下行从竖线右边 9px 起，也不依赖上行的宽度
+        assert!(DOWN_DX > SEP_DX + 6.0, "竖线与下行要留出可辨认的间距");
     }
 
     /// 展开图标的热区必须整个落在窗口内，否则用户点不到那一角。
