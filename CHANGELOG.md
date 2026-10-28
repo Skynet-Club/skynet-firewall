@@ -1,5 +1,19 @@
 # 更新日志
 
+## 1.0.72
+
+修一个换 logo 才暴露的崩溃：内置图标解码硬假设 PNG 是 RGBA。
+
+- `rsvg-convert` 遇到不透明的图会存成 **RGB**（每像素 3 字节）。加载代码原来直接
+  `ColorImage::from_rgba_unmultiplied(w, h, buf)`，而它的 assert 要 `w*h*4`——
+  **assert 失败是 panic，不是返回错误**，外面的 `unwrap_or_else` 兜底根本进不去，界面直接起不来。
+- 现在 `decode_icon()` 用 `png::Transformations::normalize_to_color8() | ALPHA` 强制出 RGBA8，
+  并再校验一次长度；任何异常只返回 `None` 走透明占位，绝不 panic。
+- 回归测试 `decode_icon_accepts_rgb_and_rgba_png`：RGB / RGBA 两种都要能解、内置那张要能解、
+  垃圾数据只能返回 None。反证过——去掉转换立刻 panic 红，加回绿。
+
+测试 85 → 86。
+
 ## 1.0.71
 
 换新 logo。

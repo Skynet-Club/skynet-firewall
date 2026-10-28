@@ -2029,19 +2029,34 @@ impl eframe::App for Sentinel {
 fn load_app_icon(ctx: &egui::Context) -> egui::TextureHandle {
     const PNG: &[u8] = include_bytes!("../assets/icon-64.png");
 
-    let img = (|| {
-        let mut reader = png::Decoder::new(PNG).read_info().ok()?;
-        let mut buf = vec![0; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut buf).ok()?;
-        Some(egui::ColorImage::from_rgba_unmultiplied(
-            [info.width as usize, info.height as usize],
-            &buf[..info.buffer_size()],
-        ))
-    })();
-
     // 解码失败不能让整个界面起不来：画个空占位就行。
-    let img = img.unwrap_or_else(|| egui::ColorImage::filled([64, 64], egui::Color32::TRANSPARENT));
+    let img =
+        decode_icon(PNG).unwrap_or_else(|| egui::ColorImage::filled([64, 64], egui::Color32::TRANSPARENT));
     ctx.load_texture("app-icon", img, egui::TextureOptions::LINEAR)
+}
+
+/// 把 PNG 解成 egui 要的 RGBA。
+///
+/// 关键：**不能假设源图是 RGBA**。`rsvg-convert` 遇到不透明的图会存成 RGB（每像素 3 字节），
+/// 这时 buffer 是 w*h*3，而 `from_rgba_unmultiplied` 要 w*h*4——它的 assert 是 panic，
+/// 不是返回错误，外面的 `unwrap_or_else` 兜不住，整个界面起不来。
+/// 换一张 logo 就能踩到，所以这里用 png 自带的转换强制出 RGBA8，并再校验一次长度。
+fn decode_icon(png_bytes: &[u8]) -> Option<egui::ColorImage> {
+    let mut decoder = png::Decoder::new(png_bytes);
+    decoder.set_transformations(
+        png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+
+    let (w, h) = (info.width as usize, info.height as usize);
+    let want = w * h * 4;
+    let got = &buf[..info.buffer_size()];
+    if w == 0 || h == 0 || got.len() != want {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], got))
 }
 
 /// 画表头，返回被点中的排序列（没点返回 None）。
@@ -2915,6 +2930,34 @@ mod tests {
     }
 
     /// 列表只负责选：点一行就选中它，不再有开关按钮。
+    /// 换 logo 踩到的坑：不透明的 PNG 会被存成 RGB，而加载代码原来硬假设 RGBA，
+    /// `from_rgba_unmultiplied` 当场 panic，界面起不来。两种都要能解。
+    #[test]
+    fn decode_icon_accepts_rgb_and_rgba_png() {
+        let make = |color: png::ColorType, channels: usize| {
+            let mut out = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut out, 8, 8);
+                enc.set_color(color);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&vec![0x40u8; 8 * 8 * channels]).unwrap();
+            }
+            out
+        };
+
+        let rgb = decode_icon(&make(png::ColorType::Rgb, 3)).expect("RGB PNG 必须能解");
+        assert_eq!(rgb.size, [8, 8]);
+        let rgba = decode_icon(&make(png::ColorType::Rgba, 4)).expect("RGBA PNG 必须能解");
+        assert_eq!(rgba.size, [8, 8]);
+
+        // 内置的那张也要能解（防止真图标坏了却没人发现）
+        assert!(decode_icon(include_bytes!("../assets/icon-64.png")).is_some());
+
+        // 垃圾数据只能返回 None，绝不能 panic
+        assert!(decode_icon(b"not a png").is_none());
+    }
+
     #[test]
     fn clicking_a_row_selects_it() {
         let ctx = egui::Context::default();
