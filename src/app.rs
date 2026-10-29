@@ -1880,32 +1880,34 @@ impl Sentinel {
                     ConnTab::Udp => "  没有 udp 连接",
                 };
 
-                if shown.is_empty() {
-                    // 空的时候不需要滚动区，直接一行提示
-                    terminal_frame().show(ui, |ui| {
+                // 高度写死：空列表也要占同样一块地方。
+                // 原来「没连接」走的是另一条分支、只画一行提示，窗体当场塌成一行高；
+                // 于是在应用之间切来切去时这块忽高忽低，整张详情卡跟着上下跳。
+                terminal_frame().show(ui, |ui| {
+                    ui.set_min_height(TERM_BODY_H);
+                    ui.set_max_height(TERM_BODY_H);
+                    if shown.is_empty() {
                         ui.label(
                             RichText::new(empty_hint)
                                 .monospace()
                                 .size(10.5)
                                 .color(MATRIX_DIM),
                         );
-                    });
-                } else {
-                    terminal_frame().show(ui, |ui| {
+                    } else {
                         // show_rows 只渲染可见范围：浏览器这种几百条连接的应用，
                         // 全量绘制的开销是每帧几千次文字绘制，虚拟化后只剩几十次。
                         egui::ScrollArea::vertical()
                             .id_salt("connterm")
                             .auto_shrink([false, false])
-                            .show_rows(ui, 13.0, shown.len(), |ui, range| {
+                            .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
                                 for i in range {
                                     if let Some(c) = shown.get(i) {
                                         conn_row(ui, c, self.conn_sort);
                                     }
                                 }
                             });
-                    });
-                }
+                    }
+                });
                 if app.conn_list.len() < app.conns {
                     ui.label(
                         RichText::new(format!(
@@ -2802,6 +2804,19 @@ fn rate_short(bps: f64) -> String {
     }
 }
 
+/// 连接行的列布局（相对终端内容左缘）。绘制与测试共用同一组数：
+/// 改这里就等于改「哪一列在哪」，不会出现测试和实际各说各话。
+/// 连接行行高，以及终端窗体的固定内容高度（12 行）。
+/// 19.5 逻辑像素一行——再密一点在 2x 屏上就分不清行界。
+const CONN_ROW_H: f32 = 13.0;
+const TERM_BODY_H: f32 = CONN_ROW_H * 12.0;
+
+const PEER_X: f32 = 48.0;
+const PEER_W: f32 = 96.0;
+const STATE_W: f32 = 26.0;
+const UP_X: f32 = 176.0;
+const DOWN_X: f32 = 214.0;
+
 /// 画一行连接：四段各自定位、各自上色，形成终端里那种分栏。
 ///
 /// 颜色跟着终端当前的方向走：按下行排时是 Matrix 绿，按上行排时是波形的蓝。
@@ -2819,8 +2834,24 @@ fn conn_row(ui: &mut Ui, c: &Conn, sort: ConnSort) {
     let mono = FontId::monospace(10.5);
     p.text(pos2(x + 26.0, cy), Align2::RIGHT_CENTER, port, mono.clone(), main);
     p.text(pos2(x + 30.0, cy), Align2::LEFT_CENTER, "->", mono.clone(), dim);
-    p.text(pos2(x + 48.0, cy), Align2::LEFT_CENTER, peer, mono.clone(), main);
-    p.text(pos2(x + 150.0, cy), Align2::LEFT_CENTER, state, mono.clone(), dim);
+    // 对端列定宽 96px、状态列从 x+146 起。原来对端只按「16 个字符」收窄，
+    // 而 16 字符在 10.5px 等宽里是 104px —— 比列宽宽 2px，长地址会直接顶到状态上，
+    // 屏幕上就是 `218.11.15.33:443EST` 这种粘在一起的样子。改成按像素截断，两套口径合一。
+    p.text(
+        pos2(x + 48.0, cy),
+        Align2::LEFT_CENTER,
+        fit_text(&peer, PEER_W, 10.5),
+        mono.clone(),
+        main,
+    );
+    // 状态列 26px（放得下 CLOSEW 的 4 字符），再长也只会收成 `..`，不会挤到速率列
+    p.text(
+        pos2(x + PEER_X + PEER_W + 2.0, cy),
+        Align2::LEFT_CENTER,
+        fit_text(&state, STATE_W, 10.5),
+        mono.clone(),
+        dim,
+    );
 
     // 两个方向的速率同时显示，当前排序方向的那一列用亮色，另一列压暗。
     // 这样每行信息是完整的，切换时也能明显看出「现在在看哪一边」。
@@ -2835,14 +2866,14 @@ fn conn_row(ui: &mut Ui, c: &Conn, sort: ConnSort) {
         MATRIX.gamma_multiply(0.4)
     };
     p.text(
-        pos2(x + 172.0, cy),
+        pos2(x + UP_X, cy),
         Align2::LEFT_CENTER,
         format!("↑{}", rate_short(c.up_bps)),
         mono.clone(),
         up_col,
     );
     p.text(
-        pos2(x + 210.0, cy),
+        pos2(x + DOWN_X, cy),
         Align2::LEFT_CENTER,
         format!("↓{}", rate_short(c.down_bps)),
         mono,
@@ -2986,6 +3017,34 @@ mod tests {
     }
 
     /// 字段定长：对端最多 21 字符、状态最多 6 字符，否则竖列会歪。
+    /// 连接行的列不许互相压盖：这是「详情卡错位」的直接判据。
+    #[test]
+    fn conn_row_columns_do_not_overlap() {
+        // 对端列结束 + 2px 间隙之后才是状态列，状态列结束之后才是速率列
+        assert!(
+            PEER_X + PEER_W + 2.0 + STATE_W <= UP_X,
+            "对端/状态/上行三列区间重叠：{} + {} + 2 + {} > {}",
+            PEER_X, PEER_W, STATE_W, UP_X
+        );
+        assert!(UP_X < DOWN_X, "上行列必须在上行左边");
+
+        // 再长的对端，截断之后也必须落在列宽内（含 IPv6 与域名两种极端）
+        for peer in [
+            "218.11.15.33:443",
+            "2409:8c00:8401:abcd:ffff::1:443",
+            "slardar-bd.feishu.cn.queniukw.com",
+        ] {
+            let out = fit_text(peer, PEER_W, 10.5);
+            let w: f32 = out.chars().map(|c| char_w(c, 10.5)).sum();
+            assert!(w <= PEER_W, "{peer} 截断成 {out} 后仍超宽 {w} > {PEER_W}");
+        }
+
+        // 最长的状态（CLOSEW = 6 字符）也必须收进状态列
+        let out = fit_text("CLOSEW", STATE_W, 10.5);
+        let w: f32 = out.chars().map(|c| char_w(c, 10.5)).sum();
+        assert!(w <= STATE_W, "状态 {out} 超宽 {w} > {STATE_W}");
+    }
+
     #[test]
     fn conn_parts_are_fixed_width() {
         let a = Conn {
