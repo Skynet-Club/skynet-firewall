@@ -226,12 +226,22 @@ fn main() {
     let mut bucket = fwcore::ledger::FlowBucket::new(run_id);
     let mut prev_totals: std::collections::HashMap<String, (u64, u64)> =
         std::collections::HashMap::new();
-    loop {
+    // 外层为什么要带标签：原来 `Cmd::Quit => break` 只跳出内层命令循环，
+    // 外层采样循环继续转 —— 界面退出了，root 采集器还活着，一直占着
+    // /run/skynet-firewall-helper.pid 和一个 bpftrace 探针。
+    // 用户在系统监视器里看到的就是「点了退出，进程还在」。
+    'sampling: loop {
         // 先处理命令，再采样，保证「点了阻断」下一帧就生效。
         loop {
             let cmd = match rx.try_recv() {
                 Ok(c) => c,
-                Err(_) => break,
+                // 没命令：继续采样
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                // 管道断了 = 界面已经不在了，采集器跟着退（界面崩了也不能留后台探针）
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    eprintln!("界面已断开，采集器退出");
+                    break 'sampling;
+                }
             };
             // 每个动作都要进账本：谁、对谁、做什么、成没成。
             // 界面上「已阻断」一闪而过，账本里得留得住。
@@ -304,7 +314,10 @@ fn main() {
                         format!("全部放行失败：{e}"),
                     ),
                 },
-                Cmd::Quit => break,
+                Cmd::Quit => {
+                    eprintln!("收到退出命令，采集器退出");
+                    break 'sampling;
+                }
             };
             notice = Some(msg);
             let _ = ledger.append(&fwcore::ledger::Record::Action {

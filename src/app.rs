@@ -144,6 +144,8 @@ pub struct Sentinel {
     qa_box_at: Option<std::time::Instant>,
     /// QA：火柴盒形态下到点自动切回大窗（走的是和点图标同一条 leave_mini）
     qa_back_at: Option<std::time::Instant>,
+    /// QA：`FWMON_QA_QUIT=<秒>` 到点走托盘退出的同一条路径（量退出耗时、抓卡住的栈）。
+    qa_quit_at: Option<std::time::Instant>,
     /// 标题栏左侧的应用图标。第一次画时解码，之后复用同一个纹理。
     icon_tex: Option<egui::TextureHandle>,
     /// 上行灯 / 下行灯最近一次「看到数据」的时刻。None = 这段时间没动过。
@@ -292,6 +294,11 @@ impl Sentinel {
         // 静态截图才核得了（拖动是活的）。只改显示，不动内核规则。
         // QA：FWMON_QA_MINI=1 时开局就是火柴盒形态（用来验证切换，不用人点按钮）
         let qa_box = std::env::var("FWMON_QA_MINI").ok().as_deref() == Some("1");
+        // QA：FWMON_QA_QUIT=<秒> 到点走托盘退出的同一条路径
+        let qa_quit_at = std::env::var("FWMON_QA_QUIT")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs_f32(secs));
         let qa_level = match std::env::var("FWMON_QA_LEVEL").ok().as_deref() {
             Some("low") => Some(SecurityLevel::Low),
             Some("high") => Some(SecurityLevel::High),
@@ -348,6 +355,7 @@ impl Sentinel {
                 std::time::Instant::now() + std::time::Duration::from_secs(4)
             }),
             qa_back_at: None,
+            qa_quit_at,
             qa_hide_at: std::env::var("FWMON_QA_HIDE")
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
@@ -411,6 +419,7 @@ impl Sentinel {
             qa_hide_at: None,
             qa_box_at: None,
             qa_back_at: None,
+            qa_quit_at: None,
             icon_tex: None,
             up_blink: None,
             down_blink: None,
@@ -711,13 +720,21 @@ impl Sentinel {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                TrayCmd::Quit => {
-                    self.quitting = true;
-                    self.shutdown();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                TrayCmd::Quit => self.quit_from_tray(ctx),
             }
         }
+    }
+
+    /// 走托盘「退出」的同一串动作：退出测时、抓栈定位都靠这条路径。
+    /// 提成方法是为了 QA 旋钮能原样复用，不复制一份逻辑出来。
+    fn quit_from_tray(&mut self, ctx: &egui::Context) {
+        eprintln!("退出：开始（发 Release/Quit，再关窗口）");
+        let t0 = std::time::Instant::now();
+        self.quitting = true;
+        self.shutdown();
+        eprintln!("退出：命令已发给采集器，用时 {:?}", t0.elapsed());
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        eprintln!("退出：已发 Close，用时 {:?}", t0.elapsed());
     }
 
     /// 真退出：摘规则、退采集器。关窗口（收到托盘）不走这里。
@@ -733,6 +750,13 @@ impl Sentinel {
         self.pump(&ctx);
         self.expire_blink();
         self.try_reconnect();
+        // QA：到点走托盘「退出」的同一条路径，用来量退出耗时、抓卡住的栈
+        if let Some(at) = self.qa_quit_at {
+            if std::time::Instant::now() >= at {
+                self.qa_quit_at = None;
+                self.quit_from_tray(&ctx);
+            }
+        }
         // QA：到点自动切回，验证「火柴盒 → 大窗」这条路径
         if let Some(at) = self.qa_back_at {
             if std::time::Instant::now() >= at {
