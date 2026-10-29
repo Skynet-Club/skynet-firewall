@@ -91,17 +91,41 @@ impl ksni::Tray for Tray {
     }
 }
 
+/// 托盘句柄。留着只为一件事：**退出时把 SNI 名字从 D-Bus 上注销**。
+///
+/// 不注销的后果实测过：进程早没了，`org.kde.StatusNotifierItem-<pid>-1` 还挂在
+/// `StatusNotifierWatcher` 的列表里，桌面就一直认为这个应用还在跑——Dock 上留着运行点，
+/// 点它的时候鼠标转圈等一个永远不会回应的进程。用户看到的就是「点了退出，程序还在」。
+static TRAY_HANDLE: std::sync::Mutex<Option<ksni::blocking::Handle<Tray>>> =
+    std::sync::Mutex::new(None);
+
 /// 启动托盘，返回接收命令的通道。
 /// 桌面没有 SNI 宿主时返回 None —— 那就老老实实关窗口即退出，
 /// 免得用户关了窗口却找不到入口。
 pub fn start(ctx: egui::Context) -> Option<Receiver<TrayCmd>> {
     let (tx, rx) = channel();
     match ksni::blocking::TrayMethods::spawn(Tray { tx, ctx }) {
-        Ok(_handle) => Some(rx),
+        Ok(handle) => {
+            if let Ok(mut g) = TRAY_HANDLE.lock() {
+                *g = Some(handle);
+            }
+            Some(rx)
+        }
         Err(e) => {
             eprintln!("托盘起不来（{e}），关窗口将直接退出");
             None
         }
+    }
+}
+
+/// 注销托盘服务（发 `StatusNotifierItemUnregistered` 并断开名字）。
+/// 退出路径必须调它；正常退出时它是最后几毫秒里的一个本地 D-Bus 往返。
+pub fn shutdown_tray() {
+    let handle = TRAY_HANDLE.lock().ok().and_then(|mut g| g.take());
+    if let Some(h) = handle {
+        let t0 = std::time::Instant::now();
+        h.shutdown().wait();
+        eprintln!("托盘已注销，用时 {:?}", t0.elapsed());
     }
 }
 

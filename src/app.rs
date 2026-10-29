@@ -733,6 +733,9 @@ impl Sentinel {
         self.quitting = true;
         self.shutdown();
         eprintln!("退出：命令已发给采集器，用时 {:?}", t0.elapsed());
+        // 先注销托盘再关窗口：D-Bus 上的 SNI 名字不清掉，桌面的运行点会一直留着
+        crate::tray::shutdown_tray();
+        eprintln!("退出：托盘已处理，用时 {:?}", t0.elapsed());
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         eprintln!("退出：已发 Close，用时 {:?}", t0.elapsed());
     }

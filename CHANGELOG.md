@@ -1,5 +1,27 @@
 # 更新日志
 
+## 1.0.76
+
+修「托盘退出后 Dock 还显示运行中、鼠标转圈」的真正原因：**SNI 名字没注销**。
+
+- 现象：点托盘「退出」，进程其实没了，但桌面一直认为它在跑——Dock 留着运行点，
+  点它时鼠标转圈等一个永远不会回应的进程。
+- 证据（`StatusNotifierWatcher.RegisteredStatusNotifierItems`）：
+  ```
+  org.kde.StatusNotifierItem-304275-1   ← pid 304275 早已退出，名字还挂着
+  ```
+- 根因两层：
+  1. `ksni::blocking::TrayMethods::spawn(...)` 的 handle 被 `Ok(_handle)` 直接丢掉，
+     退出时没有任何人发 `StatusNotifierItemUnregistered`；
+  2. 采集器（root）继承了界面的 D-Bus 连接 fd，它不退，名字就释放不掉。
+     而采集器原来收到退出命令也不退（见 1.0.75），于是一起挂着。
+- 现在 handle 存进 `TRAY_HANDLE`，退出路径 `quit_from_tray()` 里显式调
+  `handle.shutdown().wait()` 注销（实测 522µs），再关窗口。
+- 实测：`FWMON_QA_QUIT=20` → 退出后 1.5 秒 `fwmon=0 helper=0 bpftrace=0`，
+  SNI 列表只剩 wechat / artcraft / skynet-term（都不是我们）。
+
+测试 87 项。
+
 ## 1.0.75
 
 托盘「退出」的收尾补两个洞，并把退出过程写成日志。
