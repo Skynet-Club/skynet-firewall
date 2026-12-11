@@ -3307,6 +3307,100 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// 从实际渲染出的 shape 里量边距：详情卡底色（DOCK）框 vs 终端底色（MATRIX_BG）框。
+    /// 三边（左/右/底）必须都是 DETAIL_MARGIN，终端才不会悬空。
+    #[test]
+    fn terminal_sits_flush_with_the_detail_card() {
+        fn collect(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn biggest(rects: &[(Rect, Color32)], fill: Color32) -> Option<Rect> {
+            rects
+                .iter()
+                .filter(|(_, c)| *c == fill)
+                .map(|(r, _)| *r)
+                .max_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+        }
+
+        let ctx = egui::Context::default();
+        // 列表里得有连接：空列表时终端框按文字收缩，量不出「左右边距」。
+        let mut snap = snapshot(false);
+        snap.apps[0].conns = 2;
+        snap.apps[0].conn_list = vec![
+            Conn {
+                proto: "tcp".into(),
+                local_port: 443,
+                peer: "1.2.3.4:443".into(),
+                state: "ESTAB".into(),
+                ..Default::default()
+            },
+            Conn {
+                proto: "tcp".into(),
+                local_port: 51000,
+                peer: "api.github.com:443".into(),
+                state: "ESTAB".into(),
+                ..Default::default()
+            },
+        ];
+        let mut s = Sentinel::for_test(snap);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 720.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| s.draw(ui));
+        let mut rects = Vec::new();
+        for cs in &out.shapes {
+            collect(&cs.shape, &mut rects);
+        }
+        out.textures_delta.clear();
+
+        let dock = biggest(&rects, theme::DOCK).expect("详情卡底色没画出来");
+        let term = biggest(&rects, MATRIX_BG).expect("终端窗体底色没画出来");
+
+        let left = term.left() - dock.left();
+        let right = dock.right() - term.right();
+        let bottom = dock.bottom() - term.bottom();
+        println!(
+            "详情卡 x {:.1}..{:.1} y {:.1}..{:.1}",
+            dock.left(),
+            dock.right(),
+            dock.top(),
+            dock.bottom()
+        );
+        println!(
+            "终端   x {:.1}..{:.1} y {:.1}..{:.1}",
+            term.left(),
+            term.right(),
+            term.top(),
+            term.bottom()
+        );
+        println!("边距 左={left:.1} 右={right:.1} 底={bottom:.1}");
+
+        // 三边必须同宽：左/右是 DETAIL_MARGIN + 详情卡描边 1，底也得跟它们一样。
+        // 只比三边是否一致，能钉住「底边悬空」这类回退，又不被描边占位偶然影响。
+        assert!(
+            (left - right).abs() < 0.5,
+            "左右边距不对称：左 {left} / 右 {right}"
+        );
+        assert!(
+            (bottom - left).abs() < 0.5,
+            "底边距 {bottom} 应等于左右边距 {left}（否则终端悬空）"
+        );
+        assert!(
+            (left - (DETAIL_MARGIN as f32 + 1.0)).abs() < 0.5,
+            "边距 {left} 应为 DETAIL_MARGIN({DETAIL_MARGIN}) + 描边 1"
+        );
+        assert_eq!(term.height(), TERM_FRAME_H, "终端高度不变");
+    }
+
     #[test]
     fn conn_parts_are_fixed_width() {
         let a = Conn {
