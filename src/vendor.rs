@@ -103,7 +103,9 @@ impl Default for VendorCache {
 
 impl VendorCache {
     pub fn new() -> Self {
-        Self { map: HashMap::new() }
+        Self {
+            map: HashMap::new(),
+        }
     }
 
     pub fn get(&self, exe: &str) -> Option<&str> {
@@ -127,7 +129,9 @@ impl VendorCache {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
                 // 形如 "iproute2: /usr/bin/ss"；多路径同一个包时会写 ", /path2"
-                let Some((pkg, paths)) = line.split_once(": ") else { continue };
+                let Some((pkg, paths)) = line.split_once(": ") else {
+                    continue;
+                };
                 for p in paths.split(", ") {
                     pkg_of.insert(p.trim().to_string(), pkg.trim().to_string());
                 }
@@ -135,22 +139,32 @@ impl VendorCache {
         }
 
         // 2) 一次性问这些包的维护者。
-        let pkgs: Vec<String> = pkg_of.values().cloned().collect::<std::collections::HashSet<_>>().into_iter().collect();
+        let pkgs: Vec<String> = pkg_of
+            .values()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
         let mut maint_of: HashMap<String, String> = HashMap::new();
         if !pkgs.is_empty() {
             let mut cmd = Command::new("dpkg-query");
-            cmd.arg("-W").arg("-f=${Package}\t${Maintainer}\n").args(&pkgs);
+            cmd.arg("-W")
+                .arg("-f=${Package}\t${Maintainer}\n")
+                .args(&pkgs);
             if let Ok(out) = cmd.output() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
-                    let Some((pkg, maint)) = line.split_once('\t') else { continue };
+                    let Some((pkg, maint)) = line.split_once('\t') else {
+                        continue;
+                    };
                     maint_of.insert(pkg.trim().to_string(), tidy_maintainer(maint));
                 }
             }
         }
 
         for exe in todo {
-            self.map.insert(exe.clone(), resolve_one(&exe, &pkg_of, &maint_of));
+            self.map
+                .insert(exe.clone(), resolve_one(&exe, &pkg_of, &maint_of));
         }
     }
 }
@@ -210,7 +224,13 @@ const GENERIC_MAINTAINERS: &[&str] = &[
 
 /// "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>" → "Ubuntu Developers"
 fn tidy_maintainer(raw: &str) -> String {
-    let name = raw.split('<').next().unwrap_or(raw).trim().trim_end_matches(',').trim();
+    let name = raw
+        .split('<')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_end_matches(',')
+        .trim();
     if name.is_empty() || GENERIC_MAINTAINERS.contains(&name) {
         String::new()
     } else {
@@ -225,7 +245,10 @@ mod tests {
     #[test]
     fn known_app_wins_over_package() {
         let mut pkg_of = HashMap::new();
-        pkg_of.insert("/usr/bin/google-chrome".to_string(), "google-chrome-stable".to_string());
+        pkg_of.insert(
+            "/usr/bin/google-chrome".to_string(),
+            "google-chrome-stable".to_string(),
+        );
         let m = resolve_one("/usr/bin/google-chrome", &pkg_of, &HashMap::new());
         assert_eq!(m, "Google");
     }
@@ -240,19 +263,29 @@ mod tests {
 
     #[test]
     fn unknown_binary_is_labelled_honestly() {
-        let m = resolve_one("/home/skynet/build/my-tool", &HashMap::new(), &HashMap::new());
+        let m = resolve_one(
+            "/home/skynet/build/my-tool",
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(m, "本地安装");
     }
 
     #[test]
     fn maintainer_email_is_stripped() {
-        assert_eq!(tidy_maintainer("Mozilla Team <pkg-mozilla@x.org>"), "Mozilla Team");
+        assert_eq!(
+            tidy_maintainer("Mozilla Team <pkg-mozilla@x.org>"),
+            "Mozilla Team"
+        );
     }
 
     /// 满屏 "Ubuntu Developers" 等于没信息量，这类通用值要退回去显示包名。
     #[test]
     fn generic_maintainer_falls_back_to_package() {
-        assert_eq!(tidy_maintainer("Ubuntu Developers <ubuntu-devel@lists.ubuntu.com>"), "");
+        assert_eq!(
+            tidy_maintainer("Ubuntu Developers <ubuntu-devel@lists.ubuntu.com>"),
+            ""
+        );
         let mut pkg_of = HashMap::new();
         pkg_of.insert("/usr/sbin/sshd".to_string(), "openssh-server".to_string());
         let mut maint = HashMap::new();

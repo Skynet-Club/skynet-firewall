@@ -32,9 +32,7 @@ impl SecurityLevel {
     pub fn desc(self) -> &'static str {
         match self {
             SecurityLevel::Low => "低 · 只观测，不自动挡任何东西",
-            SecurityLevel::Medium => {
-                "中 · 挡掉 RDP / VNC / Telnet / SMB 等 11 个端口的入站新连接"
-            }
+            SecurityLevel::Medium => "中 · 挡掉 RDP / VNC / Telnet / SMB 等 11 个端口的入站新连接",
             SecurityLevel::High => {
                 "高 · 再加 3306 / 5432 / 6379 / 11211 / 9200 等 10 个库与管理端口（仅外部）"
             }
@@ -213,9 +211,18 @@ mod tests {
     /// 界面的命令也是同一个词，两边不会各说一套。
     #[test]
     fn security_level_serializes_lowercase() {
-        assert_eq!(serde_json::to_string(&SecurityLevel::Low).unwrap(), "\"low\"");
-        assert_eq!(serde_json::to_string(&SecurityLevel::Medium).unwrap(), "\"medium\"");
-        assert_eq!(serde_json::to_string(&SecurityLevel::High).unwrap(), "\"high\"");
+        assert_eq!(
+            serde_json::to_string(&SecurityLevel::Low).unwrap(),
+            "\"low\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SecurityLevel::Medium).unwrap(),
+            "\"medium\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SecurityLevel::High).unwrap(),
+            "\"high\""
+        );
         let c = Cmd::SetLevel {
             level: SecurityLevel::High,
         };
@@ -224,7 +231,8 @@ mod tests {
             r#"{"type":"set_level","level":"high"}"#
         );
         // 缺字段的快照也要读得出来（老 helper 发的 payload）
-        let snap: Snapshot = serde_json::from_str(r#"{"ts":1,"privileged":false,"apps":[]}"#).unwrap();
+        let snap: Snapshot =
+            serde_json::from_str(r#"{"ts":1,"privileged":false,"apps":[]}"#).unwrap();
         assert_eq!(snap.security_level, SecurityLevel::Medium, "缺省是中");
     }
 

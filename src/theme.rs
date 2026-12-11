@@ -41,46 +41,46 @@ pub fn install(ctx: &Context) {
     install_fonts(ctx);
 
     ctx.all_styles_mut(|style| {
-    let mut v = Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = DOCK;
-    v.extreme_bg_color = FIELD;
-    v.faint_bg_color = ROW_ALT;
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.30);
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+        let mut v = Visuals::dark();
+        v.panel_fill = BG;
+        v.window_fill = DOCK;
+        v.extreme_bg_color = FIELD;
+        v.faint_bg_color = ROW_ALT;
+        v.override_text_color = Some(TEXT);
+        v.selection.bg_fill = ACCENT.gamma_multiply(0.30);
+        v.selection.stroke = Stroke::new(1.0, ACCENT);
 
-    v.widgets.noninteractive.bg_fill = DOCK;
-    v.widgets.noninteractive.weak_bg_fill = DOCK;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, SEP);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(2);
+        v.widgets.noninteractive.bg_fill = DOCK;
+        v.widgets.noninteractive.weak_bg_fill = DOCK;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, SEP);
+        v.widgets.noninteractive.corner_radius = CornerRadius::same(2);
 
-    v.widgets.inactive.bg_fill = FIELD;
-    v.widgets.inactive.weak_bg_fill = FIELD;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, FIELD_BORDER);
-    v.widgets.inactive.corner_radius = CornerRadius::same(3);
+        v.widgets.inactive.bg_fill = FIELD;
+        v.widgets.inactive.weak_bg_fill = FIELD;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, FIELD_BORDER);
+        v.widgets.inactive.corner_radius = CornerRadius::same(3);
 
-    v.widgets.hovered.bg_fill = ROW_HOVER;
-    v.widgets.hovered.weak_bg_fill = ROW_HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-    v.widgets.hovered.corner_radius = CornerRadius::same(3);
+        v.widgets.hovered.bg_fill = ROW_HOVER;
+        v.widgets.hovered.weak_bg_fill = ROW_HOVER;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+        v.widgets.hovered.corner_radius = CornerRadius::same(3);
 
-    v.widgets.active.bg_fill = ROW_SEL;
-    v.widgets.active.weak_bg_fill = ROW_SEL;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    v.widgets.active.corner_radius = CornerRadius::same(3);
+        v.widgets.active.bg_fill = ROW_SEL;
+        v.widgets.active.weak_bg_fill = ROW_SEL;
+        v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+        v.widgets.active.corner_radius = CornerRadius::same(3);
 
-    style.visuals = v;
-    style.text_styles = [
-        (TextStyle::Small, FontId::proportional(10.5)),
-        (TextStyle::Body, FontId::proportional(12.0)),
-        (TextStyle::Button, FontId::proportional(12.0)),
-        (TextStyle::Heading, FontId::proportional(13.5)),
-        (TextStyle::Monospace, FontId::monospace(11.5)),
-    ]
-    .into();
-    style.spacing.item_spacing = egui::vec2(8.0, 5.0);
-    style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        style.visuals = v;
+        style.text_styles = [
+            (TextStyle::Small, FontId::proportional(10.5)),
+            (TextStyle::Body, FontId::proportional(12.0)),
+            (TextStyle::Button, FontId::proportional(12.0)),
+            (TextStyle::Heading, FontId::proportional(13.5)),
+            (TextStyle::Monospace, FontId::monospace(11.5)),
+        ]
+        .into();
+        style.spacing.item_spacing = egui::vec2(8.0, 5.0);
+        style.spacing.button_padding = egui::vec2(10.0, 4.0);
     });
 }
 
@@ -91,9 +91,10 @@ fn install_fonts(ctx: &Context) {
             continue;
         };
         let name = "cjk".to_owned();
-        fonts
-            .font_data
-            .insert(name.clone(), std::sync::Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            name.clone(),
+            std::sync::Arc::new(FontData::from_owned(bytes)),
+        );
         fonts
             .families
             .entry(FontFamily::Proportional)
@@ -112,9 +113,10 @@ fn install_fonts(ctx: &Context) {
     const LATIN_FALLBACK: &str = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf";
     if let Ok(bytes) = std::fs::read(LATIN_FALLBACK) {
         let name = "latin_fallback".to_owned();
-        fonts
-            .font_data
-            .insert(name.clone(), std::sync::Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            name.clone(),
+            std::sync::Arc::new(FontData::from_owned(bytes)),
+        );
         // push 到末尾 = 最后才回退到它，不会抢中文的字形。
         fonts
             .families

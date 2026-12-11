@@ -7,7 +7,7 @@
 //!    所以「别的用户的进程」在没授权时是看不见进程名的（连接本身仍列得出）。
 //! 3. UDP 没有内核字节记账，只显示连接、速率记 0——这一点在界面上写明，不假装有数。
 
-use crate::model::{AppNet, Conn, Snapshot, now_unix};
+use crate::model::{now_unix, AppNet, Conn, Snapshot};
 use crate::netname::NameCache;
 use crate::vendor::VendorCache;
 use std::collections::{HashMap, HashSet};
@@ -76,7 +76,10 @@ pub fn parse_ss(text: &str, proto: &'static str) -> Vec<RawConn> {
             continue;
         }
         let state = toks[0];
-        if !state.chars().all(|c| c.is_ascii_uppercase() || c == '-' || c == '_') {
+        if !state
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c == '-' || c == '_')
+        {
             continue; // 无 -a 时没有 State 列，这里不认
         }
         let (laddr, lport) = split_addr(toks[3]);
@@ -149,18 +152,34 @@ pub fn inode_to_pids(want: &HashSet<u64>) -> HashMap<u64, Vec<i32>> {
     if want.is_empty() {
         return map;
     }
-    let Ok(dir) = std::fs::read_dir("/proc") else { return map };
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return map;
+    };
     for entry in dir.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
             continue;
         };
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
         for fd in fds.flatten() {
-            let Ok(link) = std::fs::read_link(fd.path()) else { continue };
+            let Ok(link) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
             let Some(s) = link.to_str() else { continue };
-            let Some(rest) = s.strip_prefix("socket:[") else { continue };
-            let Some(num) = rest.strip_suffix(']') else { continue };
-            let Ok(ino) = num.parse::<u64>() else { continue };
+            let Some(rest) = s.strip_prefix("socket:[") else {
+                continue;
+            };
+            let Some(num) = rest.strip_suffix(']') else {
+                continue;
+            };
+            let Ok(ino) = num.parse::<u64>() else {
+                continue;
+            };
             if want.contains(&ino) {
                 map.entry(ino).or_default().push(pid);
             }
@@ -239,8 +258,22 @@ pub fn proc_info(pid: i32) -> Option<ProcInfo> {
 /// 找不到有意义的祖先就返回空串：人来手敲的命令不硬编一个假来源。
 pub fn session_label(chain: &[(i32, String, String)], self_exe: &str) -> String {
     const BRIDGES: &[&str] = &[
-        "sh", "bash", "dash", "zsh", "fish", "ksh", "sudo", "pkexec", "doas", "env", "timeout",
-        "xargs", "nohup", "setsid", "script", "run-parts",
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "fish",
+        "ksh",
+        "sudo",
+        "pkexec",
+        "doas",
+        "env",
+        "timeout",
+        "xargs",
+        "nohup",
+        "setsid",
+        "script",
+        "run-parts",
     ];
     for (pid, name, exe) in chain {
         if *pid <= 1 {
@@ -264,7 +297,11 @@ pub fn session_label(chain: &[(i32, String, String)], self_exe: &str) -> String 
         if base.starts_with("systemd") || lname.starts_with("systemd") {
             continue;
         }
-        let label = if name.is_empty() { base.as_str() } else { name.as_str() };
+        let label = if name.is_empty() {
+            base.as_str()
+        } else {
+            name.as_str()
+        };
         let label: String = label.chars().take(20).collect();
         return format!("{label}({pid})");
     }
@@ -475,7 +512,10 @@ impl Sampler {
             let pids = owners.get(&c.ino).cloned().unwrap_or_default();
             let pid = pids.iter().min().copied();
             let info = pid.and_then(|p| pinfo.get(&p).cloned());
-            let exe = info.as_ref().map(|i| i.exe.clone()).unwrap_or_else(|| "".to_string());
+            let exe = info
+                .as_ref()
+                .map(|i| i.exe.clone())
+                .unwrap_or_else(|| "".to_string());
             // 会话身份：这条连接是谁拉起的（agent 调的工具都是短命子进程，答这个要靠父链）
             let session = match (pid, info.as_ref()) {
                 (Some(p), Some(i)) => self.session_for(p, i),
@@ -696,7 +736,12 @@ LISTEN 0      4096                 [::1]:631               [::]:*  uid:0 ino:123
     fn rate_is_delta_over_time() {
         let mut s = Sampler::new();
         s.prev_at = None;
-        let a = RawConn { ino: 1, sent: 100, recv: 200, ..Default::default() };
+        let a = RawConn {
+            ino: 1,
+            sent: 100,
+            recv: 200,
+            ..Default::default()
+        };
         s.prev.insert(1, (a.sent, a.recv));
         s.prev_at = Some(Instant::now() - std::time::Duration::from_secs(2));
         // 直接验算差分口径：2 秒内 sent +2000 → 1000 B/s
@@ -717,21 +762,36 @@ LISTEN 0      4096                 [::1]:631               [::]:*  uid:0 ino:123
                 "hermes".to_string(),
                 "/home/skynet/.hermes/tools/python3.14".to_string(),
             ),
-            (1, "systemd".to_string(), "/usr/lib/systemd/systemd".to_string()),
+            (
+                1,
+                "systemd".to_string(),
+                "/usr/lib/systemd/systemd".to_string(),
+            ),
         ];
         assert_eq!(session_label(&chain, "/usr/bin/curl"), "hermes(2050)");
         // 同一程序自拉自的祖先要跳过，继续往上找谁在动手
         let self_chain = vec![
             (300, "feishu".to_string(), "/opt/feishu/feishu".to_string()),
             (400, "bash".to_string(), "/usr/bin/bash".to_string()),
-            (500, "xfce4-panel".to_string(), "/usr/bin/xfce4-panel".to_string()),
+            (
+                500,
+                "xfce4-panel".to_string(),
+                "/usr/bin/xfce4-panel".to_string(),
+            ),
         ];
-        assert_eq!(session_label(&self_chain, "/opt/feishu/feishu"), "xfce4-panel(500)");
+        assert_eq!(
+            session_label(&self_chain, "/opt/feishu/feishu"),
+            "xfce4-panel(500)"
+        );
 
         // 只有 shell：人来手敲的，不编一个来源
         let chain = vec![
             (100, "sh".to_string(), "/usr/bin/sh".to_string()),
-            (1, "systemd".to_string(), "/usr/lib/systemd/systemd".to_string()),
+            (
+                1,
+                "systemd".to_string(),
+                "/usr/lib/systemd/systemd".to_string(),
+            ),
         ];
         assert_eq!(session_label(&chain, "/usr/bin/curl"), "");
 

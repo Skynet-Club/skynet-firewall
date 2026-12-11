@@ -9,16 +9,20 @@
 //!   fwhelper --release         摘掉拦截表、把进程搬回原位（收拾残局）
 //!   fwhelper                   正常服务模式（由 fwmon 用 pkexec 拉起）
 
-use fwcore::model::{Cmd, now_unix};
-use fwcore::platform::{Backend, backend};
+#[cfg(target_os = "linux")]
+use fwcore::model::{now_unix, Cmd};
+use fwcore::platform::{backend, Backend};
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, Write};
-use std::sync::mpsc::{Receiver, channel};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 /// 给这些 pid 发 SIGTERM。返回真正发到的个数。
 ///
 /// 只发 TERM 不发 KILL：给应用一个自己收尾的机会（存盘、关连接）。
 /// 不理会信号的进程会留在列表里，用户可以再点一次。
+#[cfg(target_os = "linux")]
 fn kill_pids(pids: &[i32], expect_exe: &str) -> Result<(usize, usize), String> {
     let mut n = 0;
     let mut skipped = 0;
@@ -49,9 +53,35 @@ fn kill_pids(pids: &[i32], expect_exe: &str) -> Result<(usize, usize), String> {
     Ok((n, skipped))
 }
 
+#[cfg(target_os = "windows")]
+fn main() {
+    // M1：Windows 只观测、不拦截。按同样的 NDJSON 协议每秒输出一份快照，
+    // 让终端里能直接看到真实进程 → 连接 → 字节速率，也为后续接入界面铺路。
+    let args: Vec<String> = std::env::args().collect();
+    let once = args.iter().any(|a| a == "--once");
+    let mut be = backend();
+    loop {
+        let mut snap = be.snapshot(0);
+        snap.ts = fwcore::model::now_unix();
+        if let Ok(line) = serde_json::to_string(&snap) {
+            println!("{line}");
+        }
+        if once {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let arg = |k: &str| {
+        args.iter()
+            .position(|a| a == k)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
 
     if args.iter().any(|a| a == "--release") {
         match fwcore::guard::Guard::recover_from_disk() {
@@ -71,11 +101,7 @@ fn main() {
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
-        .or_else(|| {
-            std::env::var("SUDO_UID")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
+        .or_else(|| std::env::var("SUDO_UID").ok().and_then(|s| s.parse().ok()))
         .unwrap_or_else(fwcore::platform::current_uid);
 
     // 运维入口：直接把级别落到 nft 上（也用于验证「高级」到底挡了哪些端口）。
@@ -188,7 +214,10 @@ fn main() {
 
     if args.iter().any(|a| a == "--once") {
         let snap = be.snapshot(my_uid);
-        println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&snap).unwrap_or_default()
+        );
         return;
     }
 
@@ -259,7 +288,13 @@ fn main() {
                             true,
                             format!("已阻断（{} 个进程）", pids.len()),
                         ),
-                        Err(e) => ("block", key.clone(), e.to_string(), false, format!("阻断失败：{e}")),
+                        Err(e) => (
+                            "block",
+                            key.clone(),
+                            e.to_string(),
+                            false,
+                            format!("阻断失败：{e}"),
+                        ),
                     }
                 }
                 Cmd::Kill { key, exe } => {
@@ -282,8 +317,20 @@ fn main() {
                     ("kill", key.clone(), exe, ok, msg)
                 }
                 Cmd::Unblock { key } => match be.unblock(&key) {
-                    Ok(()) => ("unblock", key.clone(), String::new(), true, "已解除阻断".to_string()),
-                    Err(e) => ("unblock", key.clone(), e.to_string(), false, format!("解除失败：{e}")),
+                    Ok(()) => (
+                        "unblock",
+                        key.clone(),
+                        String::new(),
+                        true,
+                        "已解除阻断".to_string(),
+                    ),
+                    Err(e) => (
+                        "unblock",
+                        key.clone(),
+                        e.to_string(),
+                        false,
+                        format!("解除失败：{e}"),
+                    ),
                 },
                 Cmd::SetLevel { level } => {
                     let detail = format!("{}·{}", level.label(), level.desc());
@@ -305,7 +352,13 @@ fn main() {
                     }
                 }
                 Cmd::Release => match be.release() {
-                    Ok(()) => ("release", String::new(), String::new(), true, "已全部放行".to_string()),
+                    Ok(()) => (
+                        "release",
+                        String::new(),
+                        String::new(),
+                        true,
+                        "已全部放行".to_string(),
+                    ),
                     Err(e) => (
                         "release",
                         String::new(),
@@ -374,8 +427,10 @@ fn main() {
 ///
 /// 为什么不让两个共存：它们各自维护流量基线、各写一份账本 → 数字翻倍；
 /// 还会各自往 cgroup 里迁进程、各自摘 nft 表，互相打架。
+#[cfg(target_os = "linux")]
 const HELPER_LOCK: &str = "/run/skynet-firewall-helper.pid";
 
+#[cfg(target_os = "linux")]
 fn claim_helper_slot() -> Result<(), String> {
     if let Ok(text) = std::fs::read_to_string(HELPER_LOCK) {
         if let Ok(old) = text.trim().parse::<i32>() {

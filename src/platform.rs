@@ -62,9 +62,7 @@ pub mod linux {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     ev.note()
                 }
-                None => Some(
-                    "连接事件源不可用（需要 root 与 bpftrace）；短连接会漏记".to_string(),
-                ),
+                None => Some("连接事件源不可用（需要 root 与 bpftrace）；短连接会漏记".to_string()),
             };
             Self {
                 sampler,
@@ -204,7 +202,713 @@ pub mod linux {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+pub mod windows {
+    //! Windows 观测后端（M1）：只读连接与字节速率，不做任何拦截。
+    //!
+    //! - 连接清单来自 `GetExtendedTcpTable` / `GetExtendedUdpTable`，自带 pid；
+    //! - pid → 可执行路径走 Toolhelp32 快照 + `QueryFullProcessImageNameW`；
+    //! - TCP 字节速率用 `GetPerTcpConnectionEStats`（IPv4 与 IPv6 各一路）两次采样差分；
+    //! - M1 不碰 WFP：`block` / `unblock` / `set_security_level` 都明确报“M2 未实现”。
+
+    use super::Backend;
+    use crate::model::{AppNet, Conn, SecurityLevel, Snapshot};
+    use std::collections::HashMap;
+    use std::mem::size_of;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::Instant;
+
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, GetPerTcp6ConnectionEStats,
+        GetPerTcpConnectionEStats, SetPerTcp6ConnectionEStats, SetPerTcpConnectionEStats,
+        TCP_ESTATS_DATA_ROD_v0, TCP_ESTATS_DATA_RW_v0, TcpConnectionEstatsData, MIB_TCP6ROW,
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_LH, MIB_TCPROW_LH_0,
+        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    };
+    use windows::Win32::Networking::WinSock::{IN6_ADDR, IN6_ADDR_0};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    /// 明细留全（阻断时要逐条断既有连接），界面只显示前 30 条。
+    const MAX_CONNS_PER_APP: usize = 500;
+
+    /// 一条 TCP 连接在两次采样之间的稳定身份。pid 会复用，所以把四元组也带上。
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct ConnKey {
+        pid: u32,
+        local: String,
+        local_port: u16,
+        remote: String,
+        remote_port: u16,
+    }
+
+    struct ObsConn {
+        pid: u32,
+        proto: &'static str,
+        local_port: u16,
+        remote: String,
+        remote_port: u16,
+        state: String,
+        listen: bool,
+        sent: u64,
+        recv: u64,
+        up_bps: f64,
+        down_bps: f64,
+        delta_up: u64,
+        delta_down: u64,
+    }
+
+    type EstatsSample = (Instant, HashMap<ConnKey, (u64, u64)>);
+
+    pub struct WindowsBackend {
+        /// 上一轮 ESTATS 采样：时间点 + 每条连接的累计字节。
+        prev: Option<EstatsSample>,
+        /// 应用维度的累计字节（只增不减，对齐 Linux 端 total_up / total_down）。
+        totals: HashMap<String, (u64, u64)>,
+    }
+
+    impl WindowsBackend {
+        pub fn new() -> Self {
+            Self {
+                prev: None,
+                totals: HashMap::new(),
+            }
+        }
+    }
+
+    impl Default for WindowsBackend {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    fn ipv4(addr: u32) -> String {
+        // MIB 表里 IPv4 地址按网络字节序存进 DWORD，`to_le_bytes` 还原成内存里的 octets。
+        Ipv4Addr::from(addr.to_le_bytes()).to_string()
+    }
+
+    fn ipv6(addr: [u8; 16]) -> String {
+        Ipv6Addr::from(addr).to_string()
+    }
+
+    fn port(raw: u32) -> u16 {
+        // 端口也是网络字节序，只取低 16 位再按大端解释。
+        u16::from_be(raw as u16)
+    }
+
+    fn tcp_state(code: u32) -> (&'static str, bool) {
+        match code {
+            2 => ("LISTEN", true),
+            3 => ("SYN-SENT", false),
+            4 => ("SYN-RECV", false),
+            5 => ("ESTAB", false),
+            6 => ("FIN-WAIT-1", false),
+            7 => ("FIN-WAIT-2", false),
+            8 => ("CLOSE-WAIT", false),
+            9 => ("CLOSING", false),
+            10 => ("LAST-ACK", false),
+            11 => ("TIME-WAIT", false),
+            12 => ("DELETE-TCB", false),
+            _ => ("CLOSED", false),
+        }
+    }
+
+    fn wide(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    fn peer(addr: &str, port: u16) -> String {
+        if port == 0 {
+            format!("{addr}:*")
+        } else {
+            format!("{addr}:{port}")
+        }
+    }
+
+    fn estats_v4(row: &MIB_TCPROW_OWNER_PID) -> Option<(u64, u64)> {
+        let row_lh = MIB_TCPROW_LH {
+            Anonymous: MIB_TCPROW_LH_0 {
+                dwState: row.dwState,
+            },
+            dwLocalAddr: row.dwLocalAddr,
+            dwLocalPort: row.dwLocalPort,
+            dwRemoteAddr: row.dwRemoteAddr,
+            dwRemotePort: row.dwRemotePort,
+        };
+        let rw = TCP_ESTATS_DATA_RW_v0 {
+            EnableCollection: true,
+        };
+        let rw_buf = unsafe {
+            std::slice::from_raw_parts(
+                &rw as *const TCP_ESTATS_DATA_RW_v0 as *const u8,
+                size_of::<TCP_ESTATS_DATA_RW_v0>(),
+            )
+        };
+        let set_ret =
+            unsafe { SetPerTcpConnectionEStats(&row_lh, TcpConnectionEstatsData, rw_buf, 0, 0) };
+        if set_ret != 0 {
+            return None;
+        }
+        let mut data = TCP_ESTATS_DATA_ROD_v0::default();
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(
+                &mut data as *mut TCP_ESTATS_DATA_ROD_v0 as *mut u8,
+                size_of::<TCP_ESTATS_DATA_ROD_v0>(),
+            )
+        };
+        let ret = unsafe {
+            GetPerTcpConnectionEStats(
+                &row_lh,
+                TcpConnectionEstatsData,
+                None,
+                0,
+                None,
+                0,
+                Some(buf),
+                0,
+            )
+        };
+        (ret == 0).then_some((data.DataBytesOut, data.DataBytesIn))
+    }
+
+    fn estats_v6(row: &MIB_TCP6ROW_OWNER_PID) -> Option<(u64, u64)> {
+        let row6 = MIB_TCP6ROW {
+            State: MIB_TCP_STATE(row.dwState as i32),
+            LocalAddr: IN6_ADDR {
+                u: IN6_ADDR_0 {
+                    Byte: row.ucLocalAddr,
+                },
+            },
+            dwLocalScopeId: row.dwLocalScopeId,
+            dwLocalPort: row.dwLocalPort,
+            RemoteAddr: IN6_ADDR {
+                u: IN6_ADDR_0 {
+                    Byte: row.ucRemoteAddr,
+                },
+            },
+            dwRemoteScopeId: row.dwRemoteScopeId,
+            dwRemotePort: row.dwRemotePort,
+        };
+        let rw = TCP_ESTATS_DATA_RW_v0 {
+            EnableCollection: true,
+        };
+        let rw_buf = unsafe {
+            std::slice::from_raw_parts(
+                &rw as *const TCP_ESTATS_DATA_RW_v0 as *const u8,
+                size_of::<TCP_ESTATS_DATA_RW_v0>(),
+            )
+        };
+        let set_ret =
+            unsafe { SetPerTcp6ConnectionEStats(&row6, TcpConnectionEstatsData, rw_buf, 0, 0) };
+        if set_ret != 0 {
+            return None;
+        }
+        let mut data = TCP_ESTATS_DATA_ROD_v0::default();
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(
+                &mut data as *mut TCP_ESTATS_DATA_ROD_v0 as *mut u8,
+                size_of::<TCP_ESTATS_DATA_ROD_v0>(),
+            )
+        };
+        let ret = unsafe {
+            GetPerTcp6ConnectionEStats(
+                &row6,
+                TcpConnectionEstatsData,
+                None,
+                0,
+                None,
+                0,
+                Some(buf),
+                0,
+            )
+        };
+        (ret == 0).then_some((data.DataBytesOut, data.DataBytesIn))
+    }
+
+    fn tcp_table_v4() -> Vec<MIB_TCPROW_OWNER_PID> {
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let mut size = buf.len() as u32;
+            let ptr = if buf.is_empty() {
+                None
+            } else {
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+            };
+            let ret = unsafe {
+                GetExtendedTcpTable(ptr, &mut size, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
+            };
+            if ret == 0 {
+                if buf.is_empty() {
+                    return Vec::new();
+                }
+                unsafe {
+                    let table = buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
+                    let n = (*table).dwNumEntries as usize;
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    return std::slice::from_raw_parts((*table).table.as_ptr(), n).to_vec();
+                }
+            }
+            if ret != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+            buf.resize(size as usize, 0);
+        }
+        Vec::new()
+    }
+
+    fn tcp_table_v6() -> Vec<MIB_TCP6ROW_OWNER_PID> {
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let mut size = buf.len() as u32;
+            let ptr = if buf.is_empty() {
+                None
+            } else {
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+            };
+            let ret = unsafe {
+                GetExtendedTcpTable(ptr, &mut size, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)
+            };
+            if ret == 0 {
+                if buf.is_empty() {
+                    return Vec::new();
+                }
+                unsafe {
+                    let table = buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID;
+                    let n = (*table).dwNumEntries as usize;
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    return std::slice::from_raw_parts((*table).table.as_ptr(), n).to_vec();
+                }
+            }
+            if ret != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+            buf.resize(size as usize, 0);
+        }
+        Vec::new()
+    }
+
+    fn udp_table_v4() -> Vec<MIB_UDPROW_OWNER_PID> {
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let mut size = buf.len() as u32;
+            let ptr = if buf.is_empty() {
+                None
+            } else {
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+            };
+            let ret = unsafe {
+                GetExtendedUdpTable(ptr, &mut size, false, AF_INET, UDP_TABLE_OWNER_PID, 0)
+            };
+            if ret == 0 {
+                if buf.is_empty() {
+                    return Vec::new();
+                }
+                unsafe {
+                    let table = buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
+                    let n = (*table).dwNumEntries as usize;
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    return std::slice::from_raw_parts((*table).table.as_ptr(), n).to_vec();
+                }
+            }
+            if ret != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+            buf.resize(size as usize, 0);
+        }
+        Vec::new()
+    }
+
+    fn udp_table_v6() -> Vec<MIB_UDP6ROW_OWNER_PID> {
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let mut size = buf.len() as u32;
+            let ptr = if buf.is_empty() {
+                None
+            } else {
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+            };
+            let ret = unsafe {
+                GetExtendedUdpTable(ptr, &mut size, false, AF_INET6, UDP_TABLE_OWNER_PID, 0)
+            };
+            if ret == 0 {
+                if buf.is_empty() {
+                    return Vec::new();
+                }
+                unsafe {
+                    let table = buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID;
+                    let n = (*table).dwNumEntries as usize;
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    return std::slice::from_raw_parts((*table).table.as_ptr(), n).to_vec();
+                }
+            }
+            if ret != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+            buf.resize(size as usize, 0);
+        }
+        Vec::new()
+    }
+
+    fn process_names() -> HashMap<u32, String> {
+        let mut out = HashMap::new();
+        let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+            Ok(h) => h,
+            Err(_) => return out,
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry).is_ok() };
+        while ok {
+            out.insert(entry.th32ProcessID, wide(&entry.szExeFile));
+            ok = unsafe { Process32NextW(snap, &mut entry).is_ok() };
+        }
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+        out
+    }
+
+    fn full_exe(pid: u32) -> Option<String> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ret = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        ret.ok()?;
+        if len == 0 {
+            None
+        } else {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        }
+    }
+
+    fn display_name(exe: &str) -> String {
+        exe.rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未知应用")
+            .to_string()
+    }
+
+    fn is_elevated() -> bool {
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut len = size_of::<TOKEN_ELEVATION>() as u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elevation as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
+                len,
+                &mut len,
+            );
+            let _ = CloseHandle(token);
+            ok.is_ok() && elevation.TokenIsElevated != 0
+        }
+    }
+
+    impl Backend for WindowsBackend {
+        fn snapshot(&mut self, _my_uid: u32) -> Snapshot {
+            let now = Instant::now();
+            let dt = self
+                .prev
+                .as_ref()
+                .map(|(t, _)| now.duration_since(*t).as_secs_f64())
+                .unwrap_or(0.0);
+            let prev_map = self.prev.as_ref().map(|(_, m)| m);
+            let mut new_prev: HashMap<ConnKey, (u64, u64)> = HashMap::new();
+            let mut obs: Vec<ObsConn> = Vec::new();
+
+            for row in tcp_table_v4() {
+                let local = ipv4(row.dwLocalAddr);
+                let remote = ipv4(row.dwRemoteAddr);
+                let (state, listen) = tcp_state(row.dwState);
+                let bytes = estats_v4(&row);
+                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
+                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
+                let key = ConnKey {
+                    pid: row.dwOwningPid,
+                    local: local.clone(),
+                    local_port: port(row.dwLocalPort),
+                    remote: remote.clone(),
+                    remote_port: port(row.dwRemotePort),
+                };
+                let prev_bytes = prev_map.and_then(|m| m.get(&key));
+                let (up_bps, down_bps) = match prev_bytes {
+                    Some((ps, pr)) if dt > 0.0 => (
+                        sent.saturating_sub(*ps) as f64 / dt,
+                        recv.saturating_sub(*pr) as f64 / dt,
+                    ),
+                    _ => (0.0, 0.0),
+                };
+                let delta_up = match prev_bytes {
+                    Some(&(ps, _)) => sent.saturating_sub(ps),
+                    None => sent,
+                };
+                let delta_down = match prev_bytes {
+                    Some(&(_, pr)) => recv.saturating_sub(pr),
+                    None => recv,
+                };
+                new_prev.insert(key, (sent, recv));
+                obs.push(ObsConn {
+                    pid: row.dwOwningPid,
+                    proto: "tcp",
+                    local_port: port(row.dwLocalPort),
+                    remote,
+                    remote_port: port(row.dwRemotePort),
+                    state: state.to_string(),
+                    listen,
+                    sent,
+                    recv,
+                    up_bps,
+                    down_bps,
+                    delta_up,
+                    delta_down,
+                });
+            }
+
+            for row in tcp_table_v6() {
+                let local = ipv6(row.ucLocalAddr);
+                let remote = ipv6(row.ucRemoteAddr);
+                let (state, listen) = tcp_state(row.dwState);
+                let bytes = estats_v6(&row);
+                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
+                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
+                let key = ConnKey {
+                    pid: row.dwOwningPid,
+                    local: local.clone(),
+                    local_port: port(row.dwLocalPort),
+                    remote: remote.clone(),
+                    remote_port: port(row.dwRemotePort),
+                };
+                let prev_bytes = prev_map.and_then(|m| m.get(&key));
+                let (up_bps, down_bps) = match prev_bytes {
+                    Some((ps, pr)) if dt > 0.0 => (
+                        sent.saturating_sub(*ps) as f64 / dt,
+                        recv.saturating_sub(*pr) as f64 / dt,
+                    ),
+                    _ => (0.0, 0.0),
+                };
+                let delta_up = match prev_bytes {
+                    Some(&(ps, _)) => sent.saturating_sub(ps),
+                    None => sent,
+                };
+                let delta_down = match prev_bytes {
+                    Some(&(_, pr)) => recv.saturating_sub(pr),
+                    None => recv,
+                };
+                new_prev.insert(key, (sent, recv));
+                obs.push(ObsConn {
+                    pid: row.dwOwningPid,
+                    proto: "tcp",
+                    local_port: port(row.dwLocalPort),
+                    remote,
+                    remote_port: port(row.dwRemotePort),
+                    state: state.to_string(),
+                    listen,
+                    sent,
+                    recv,
+                    up_bps,
+                    down_bps,
+                    delta_up,
+                    delta_down,
+                });
+            }
+
+            for row in udp_table_v4() {
+                obs.push(ObsConn {
+                    pid: row.dwOwningPid,
+                    proto: "udp",
+                    local_port: port(row.dwLocalPort),
+                    remote: "0.0.0.0".to_string(),
+                    remote_port: 0,
+                    state: "UNCONN".to_string(),
+                    listen: false,
+                    sent: 0,
+                    recv: 0,
+                    up_bps: 0.0,
+                    down_bps: 0.0,
+                    delta_up: 0,
+                    delta_down: 0,
+                });
+            }
+
+            for row in udp_table_v6() {
+                obs.push(ObsConn {
+                    pid: row.dwOwningPid,
+                    proto: "udp",
+                    local_port: port(row.dwLocalPort),
+                    remote: "::".to_string(),
+                    remote_port: 0,
+                    state: "UNCONN".to_string(),
+                    listen: false,
+                    sent: 0,
+                    recv: 0,
+                    up_bps: 0.0,
+                    down_bps: 0.0,
+                    delta_up: 0,
+                    delta_down: 0,
+                });
+            }
+
+            let names = process_names();
+            let mut exe_cache: HashMap<u32, String> = HashMap::new();
+            let mut apps: HashMap<String, AppNet> = HashMap::new();
+
+            for c in &obs {
+                let exe = match exe_cache.get(&c.pid) {
+                    Some(e) => e.clone(),
+                    None => {
+                        let e = full_exe(c.pid).unwrap_or_else(|| {
+                            names
+                                .get(&c.pid)
+                                .cloned()
+                                .unwrap_or_else(|| format!("pid {}", c.pid))
+                        });
+                        exe_cache.insert(c.pid, e.clone());
+                        e
+                    }
+                };
+                let key = format!("{exe}#0");
+                let totals = self.totals.entry(key.clone()).or_insert((0, 0));
+                totals.0 = totals.0.saturating_add(c.delta_up);
+                totals.1 = totals.1.saturating_add(c.delta_down);
+
+                let entry = apps.entry(key.clone()).or_insert_with(|| AppNet {
+                    key: key.clone(),
+                    name: display_name(&exe),
+                    exe: exe.clone(),
+                    vendor: "未知".to_string(),
+                    uid: 0,
+                    user: String::new(),
+                    mine: true,
+                    ..Default::default()
+                });
+                entry.conns += 1;
+                entry.up_bps += c.up_bps;
+                entry.down_bps += c.down_bps;
+                if c.listen && c.local_port > 0 {
+                    entry.listen_ports.push(c.local_port);
+                }
+                entry.pids.push(c.pid as i32);
+                if entry.conn_list.len() < MAX_CONNS_PER_APP {
+                    entry.conn_list.push(Conn {
+                        proto: c.proto.to_string(),
+                        local_port: c.local_port,
+                        peer: peer(&c.remote, c.remote_port),
+                        state: c.state.clone(),
+                        listen: c.listen,
+                        up_bps: c.up_bps,
+                        down_bps: c.down_bps,
+                        sent: c.sent,
+                        recv: c.recv,
+                        domain: String::new(),
+                    });
+                }
+            }
+
+            let mut apps: Vec<AppNet> = apps.into_values().collect();
+            for app in &mut apps {
+                if let Some((up, down)) = self.totals.get(&app.key) {
+                    app.total_up = *up;
+                    app.total_down = *down;
+                }
+                app.listen_ports.sort_unstable();
+                app.listen_ports.dedup();
+                app.pids.sort_unstable();
+                app.pids.dedup();
+            }
+            // 排序键只用只增不减的累计流量，避免每秒按瞬时带宽重排、行乱跳。
+            apps.sort_by(|a, b| {
+                (b.total_up + b.total_down)
+                    .cmp(&(a.total_up + a.total_down))
+                    .then(a.name.cmp(&b.name))
+            });
+
+            self.prev = Some((now, new_prev));
+
+            Snapshot {
+                ts: crate::model::now_unix(),
+                privileged: self.is_privileged(),
+                apps,
+                error: None,
+                notice: None,
+                security_level: SecurityLevel::Low,
+                high_risk_guard: false,
+                ..Default::default()
+            }
+        }
+
+        fn is_privileged(&self) -> bool {
+            is_elevated()
+        }
+
+        fn block(&mut self, _key: &str, _pids: &[i32], _conns: &[Conn]) -> Result<(), String> {
+            Err("M2 未实现：Windows 阻断走 WFP，尚未实现".into())
+        }
+
+        fn unblock(&mut self, _key: &str) -> Result<(), String> {
+            Err("M2 未实现：Windows 阻断走 WFP，尚未实现".into())
+        }
+
+        fn release(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_security_level(&mut self, _level: SecurityLevel) -> Result<(), String> {
+            Err("M2 未实现：Windows 阻断走 WFP，尚未实现".into())
+        }
+
+        fn security_level(&self) -> SecurityLevel {
+            SecurityLevel::Low
+        }
+
+        fn counters(&self) -> (u64, u64) {
+            (0, 0)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub mod unsupported {
     //! 别的平台先占位：界面能起来，但采集为空并明确说明，不假装有数据。
     use super::Backend;
@@ -251,7 +955,12 @@ pub fn backend() -> impl Backend {
     linux::LinuxBackend::new()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+pub fn backend() -> impl Backend {
+    windows::WindowsBackend::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn backend() -> impl Backend {
     unsupported::UnsupportedBackend
 }
@@ -270,6 +979,7 @@ pub fn open_url(url: &str) {
 }
 
 /// 当前进程的 uid。helper 是 root 跑的，所以要靠参数/SESSION 变量知道「谁在看着屏幕」。
+#[cfg(target_os = "linux")]
 pub fn current_uid() -> u32 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -280,4 +990,9 @@ pub fn current_uid() -> u32 {
         })
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn current_uid() -> u32 {
+    0
 }
