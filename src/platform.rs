@@ -213,7 +213,7 @@ pub mod windows {
 
     use super::Backend;
     use crate::model::{AppNet, Conn, SecurityLevel, Snapshot};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::mem::size_of;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::time::Instant;
@@ -221,14 +221,21 @@ pub mod windows {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, GetPerTcp6ConnectionEStats,
-        GetPerTcpConnectionEStats, SetPerTcp6ConnectionEStats, SetPerTcpConnectionEStats,
-        TCP_ESTATS_DATA_ROD_v0, TCP_ESTATS_DATA_RW_v0, TcpConnectionEstatsData, MIB_TCP6ROW,
-        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_LH, MIB_TCPROW_LH_0,
-        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE, MIB_UDP6ROW_OWNER_PID,
-        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
-        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+        GetExtendedTcpTable, GetPerTcp6ConnectionEStats, GetPerTcpConnectionEStats,
+        SetPerTcp6ConnectionEStats, SetPerTcpConnectionEStats, TCP_ESTATS_DATA_ROD_v0,
+        TCP_ESTATS_DATA_RW_v0, TcpConnectionEstatsData, MIB_TCP6ROW, MIB_TCP6ROW_OWNER_PID,
+        MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE, MIB_UDP6ROW2, MIB_UDP6TABLE2, MIB_UDPROW2,
+        MIB_UDPTABLE2, TCP_TABLE_OWNER_PID_ALL,
     };
+
+    // `GetUdpTable2` 才带 dwRemoteAddr/dwRemotePort（含 pid）；windows 0.62 只生成了结构体，
+    // 函数体没绑，这里补一个最小 FFI。
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetUdpTable2(udptable: *mut MIB_UDPTABLE2, size: *mut u32, order: bool) -> u32;
+        fn GetUdp6Table2(udptable: *mut MIB_UDP6TABLE2, size: *mut u32, order: bool) -> u32;
+    }
     use windows::Win32::Networking::WinSock::{IN6_ADDR, IN6_ADDR_0};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -281,6 +288,8 @@ pub mod windows {
         prev: Option<EstatsSample>,
         /// 应用维度的累计字节（只增不减，对齐 Linux 端 total_up / total_down）。
         totals: HashMap<String, (u64, u64)>,
+        /// 已启用 ESTATS collection 的连接：之后每 tick 只读、不再重复 Set。
+        estats_enabled: HashSet<ConnKey>,
     }
 
     impl WindowsBackend {
@@ -288,10 +297,10 @@ pub mod windows {
             Self {
                 prev: None,
                 totals: HashMap::new(),
+                estats_enabled: HashSet::new(),
             }
         }
     }
-
     impl Default for WindowsBackend {
         fn default() -> Self {
             Self::new()
@@ -342,7 +351,7 @@ pub mod windows {
         }
     }
 
-    fn estats_v4(row: &MIB_TCPROW_OWNER_PID) -> Option<(u64, u64)> {
+    fn estats_v4(row: &MIB_TCPROW_OWNER_PID, enable: bool) -> Option<(u64, u64)> {
         let row_lh = MIB_TCPROW_LH {
             Anonymous: MIB_TCPROW_LH_0 {
                 dwState: row.dwState,
@@ -352,19 +361,22 @@ pub mod windows {
             dwRemoteAddr: row.dwRemoteAddr,
             dwRemotePort: row.dwRemotePort,
         };
-        let rw = TCP_ESTATS_DATA_RW_v0 {
-            EnableCollection: true,
-        };
-        let rw_buf = unsafe {
-            std::slice::from_raw_parts(
-                &rw as *const TCP_ESTATS_DATA_RW_v0 as *const u8,
-                size_of::<TCP_ESTATS_DATA_RW_v0>(),
-            )
-        };
-        let set_ret =
-            unsafe { SetPerTcpConnectionEStats(&row_lh, TcpConnectionEstatsData, rw_buf, 0, 0) };
-        if set_ret != 0 {
-            return None;
+        if enable {
+            let rw = TCP_ESTATS_DATA_RW_v0 {
+                EnableCollection: true,
+            };
+            let rw_buf = unsafe {
+                std::slice::from_raw_parts(
+                    &rw as *const TCP_ESTATS_DATA_RW_v0 as *const u8,
+                    size_of::<TCP_ESTATS_DATA_RW_v0>(),
+                )
+            };
+            let set_ret = unsafe {
+                SetPerTcpConnectionEStats(&row_lh, TcpConnectionEstatsData, rw_buf, 0, 0)
+            };
+            if set_ret != 0 {
+                return None;
+            }
         }
         let mut data = TCP_ESTATS_DATA_ROD_v0::default();
         let buf = unsafe {
@@ -387,8 +399,7 @@ pub mod windows {
         };
         (ret == 0).then_some((data.DataBytesOut, data.DataBytesIn))
     }
-
-    fn estats_v6(row: &MIB_TCP6ROW_OWNER_PID) -> Option<(u64, u64)> {
+    fn estats_v6(row: &MIB_TCP6ROW_OWNER_PID, enable: bool) -> Option<(u64, u64)> {
         let row6 = MIB_TCP6ROW {
             State: MIB_TCP_STATE(row.dwState as i32),
             LocalAddr: IN6_ADDR {
@@ -406,19 +417,21 @@ pub mod windows {
             dwRemoteScopeId: row.dwRemoteScopeId,
             dwRemotePort: row.dwRemotePort,
         };
-        let rw = TCP_ESTATS_DATA_RW_v0 {
-            EnableCollection: true,
-        };
-        let rw_buf = unsafe {
-            std::slice::from_raw_parts(
-                &rw as *const TCP_ESTATS_DATA_RW_v0 as *const u8,
-                size_of::<TCP_ESTATS_DATA_RW_v0>(),
-            )
-        };
-        let set_ret =
-            unsafe { SetPerTcp6ConnectionEStats(&row6, TcpConnectionEstatsData, rw_buf, 0, 0) };
-        if set_ret != 0 {
-            return None;
+        if enable {
+            let rw = TCP_ESTATS_DATA_RW_v0 {
+                EnableCollection: true,
+            };
+            let rw_buf = unsafe {
+                std::slice::from_raw_parts(
+                    &rw as *const TCP_ESTATS_DATA_RW_v0 as *const u8,
+                    size_of::<TCP_ESTATS_DATA_RW_v0>(),
+                )
+            };
+            let set_ret =
+                unsafe { SetPerTcp6ConnectionEStats(&row6, TcpConnectionEstatsData, rw_buf, 0, 0) };
+            if set_ret != 0 {
+                return None;
+            }
         }
         let mut data = TCP_ESTATS_DATA_ROD_v0::default();
         let buf = unsafe {
@@ -441,7 +454,21 @@ pub mod windows {
         };
         (ret == 0).then_some((data.DataBytesOut, data.DataBytesIn))
     }
+    /// 两次采样之间的增量：首帧为 0（与 Linux 口径一致），之后是累计值的差。
+    fn sample_delta(current: u64, previous: Option<u64>) -> u64 {
+        previous.map(|p| current.saturating_sub(p)).unwrap_or(0)
+    }
 
+    /// 已连接 UDP 也返回真实对端；未连接的端口为 0，给 `*` 与 UNCONN。
+    fn udp_endpoint_v4(remote_addr: u32, remote_port: u32) -> (String, u16, &'static str) {
+        let state = if remote_port == 0 { "UNCONN" } else { "ESTAB" };
+        (ipv4(remote_addr), port(remote_port), state)
+    }
+
+    fn udp_endpoint_v6(remote_addr: [u8; 16], remote_port: u32) -> (String, u16, &'static str) {
+        let state = if remote_port == 0 { "UNCONN" } else { "ESTAB" };
+        (ipv6(remote_addr), port(remote_port), state)
+    }
     fn tcp_table_v4() -> Vec<MIB_TCPROW_OWNER_PID> {
         let mut buf: Vec<u8> = Vec::new();
         for _ in 0..4 {
@@ -508,24 +535,22 @@ pub mod windows {
         Vec::new()
     }
 
-    fn udp_table_v4() -> Vec<MIB_UDPROW_OWNER_PID> {
+    fn udp_table_v4() -> Vec<MIB_UDPROW2> {
         let mut buf: Vec<u8> = Vec::new();
         for _ in 0..4 {
             let mut size = buf.len() as u32;
             let ptr = if buf.is_empty() {
-                None
+                std::ptr::null_mut()
             } else {
-                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+                buf.as_mut_ptr() as *mut MIB_UDPTABLE2
             };
-            let ret = unsafe {
-                GetExtendedUdpTable(ptr, &mut size, false, AF_INET, UDP_TABLE_OWNER_PID, 0)
-            };
+            let ret = unsafe { GetUdpTable2(ptr, &mut size, false) };
             if ret == 0 {
                 if buf.is_empty() {
                     return Vec::new();
                 }
                 unsafe {
-                    let table = buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
+                    let table = buf.as_ptr() as *const MIB_UDPTABLE2;
                     let n = (*table).dwNumEntries as usize;
                     if n == 0 {
                         return Vec::new();
@@ -541,24 +566,22 @@ pub mod windows {
         Vec::new()
     }
 
-    fn udp_table_v6() -> Vec<MIB_UDP6ROW_OWNER_PID> {
+    fn udp_table_v6() -> Vec<MIB_UDP6ROW2> {
         let mut buf: Vec<u8> = Vec::new();
         for _ in 0..4 {
             let mut size = buf.len() as u32;
             let ptr = if buf.is_empty() {
-                None
+                std::ptr::null_mut()
             } else {
-                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+                buf.as_mut_ptr() as *mut MIB_UDP6TABLE2
             };
-            let ret = unsafe {
-                GetExtendedUdpTable(ptr, &mut size, false, AF_INET6, UDP_TABLE_OWNER_PID, 0)
-            };
+            let ret = unsafe { GetUdp6Table2(ptr, &mut size, false) };
             if ret == 0 {
                 if buf.is_empty() {
                     return Vec::new();
                 }
                 unsafe {
-                    let table = buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID;
+                    let table = buf.as_ptr() as *const MIB_UDP6TABLE2;
                     let n = (*table).dwNumEntries as usize;
                     if n == 0 {
                         return Vec::new();
@@ -573,7 +596,6 @@ pub mod windows {
         }
         Vec::new()
     }
-
     fn process_names() -> HashMap<u32, String> {
         let mut out = HashMap::new();
         let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
@@ -662,9 +684,6 @@ pub mod windows {
                 let local = ipv4(row.dwLocalAddr);
                 let remote = ipv4(row.dwRemoteAddr);
                 let (state, listen) = tcp_state(row.dwState);
-                let bytes = estats_v4(&row);
-                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
-                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
                 let key = ConnKey {
                     pid: row.dwOwningPid,
                     local: local.clone(),
@@ -672,6 +691,13 @@ pub mod windows {
                     remote: remote.clone(),
                     remote_port: port(row.dwRemotePort),
                 };
+                let enable = !self.estats_enabled.contains(&key);
+                let bytes = estats_v4(&row, enable);
+                if enable && bytes.is_some() {
+                    self.estats_enabled.insert(key.clone());
+                }
+                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
+                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
                 let prev_bytes = prev_map.and_then(|m| m.get(&key));
                 let (up_bps, down_bps) = match prev_bytes {
                     Some((ps, pr)) if dt > 0.0 => (
@@ -680,14 +706,8 @@ pub mod windows {
                     ),
                     _ => (0.0, 0.0),
                 };
-                let delta_up = match prev_bytes {
-                    Some(&(ps, _)) => sent.saturating_sub(ps),
-                    None => sent,
-                };
-                let delta_down = match prev_bytes {
-                    Some(&(_, pr)) => recv.saturating_sub(pr),
-                    None => recv,
-                };
+                let delta_up = sample_delta(sent, prev_bytes.map(|(ps, _)| *ps));
+                let delta_down = sample_delta(recv, prev_bytes.map(|(_, pr)| *pr));
                 new_prev.insert(key, (sent, recv));
                 obs.push(ObsConn {
                     pid: row.dwOwningPid,
@@ -710,9 +730,6 @@ pub mod windows {
                 let local = ipv6(row.ucLocalAddr);
                 let remote = ipv6(row.ucRemoteAddr);
                 let (state, listen) = tcp_state(row.dwState);
-                let bytes = estats_v6(&row);
-                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
-                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
                 let key = ConnKey {
                     pid: row.dwOwningPid,
                     local: local.clone(),
@@ -720,6 +737,13 @@ pub mod windows {
                     remote: remote.clone(),
                     remote_port: port(row.dwRemotePort),
                 };
+                let enable = !self.estats_enabled.contains(&key);
+                let bytes = estats_v6(&row, enable);
+                if enable && bytes.is_some() {
+                    self.estats_enabled.insert(key.clone());
+                }
+                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
+                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
                 let prev_bytes = prev_map.and_then(|m| m.get(&key));
                 let (up_bps, down_bps) = match prev_bytes {
                     Some((ps, pr)) if dt > 0.0 => (
@@ -728,14 +752,8 @@ pub mod windows {
                     ),
                     _ => (0.0, 0.0),
                 };
-                let delta_up = match prev_bytes {
-                    Some(&(ps, _)) => sent.saturating_sub(ps),
-                    None => sent,
-                };
-                let delta_down = match prev_bytes {
-                    Some(&(_, pr)) => recv.saturating_sub(pr),
-                    None => recv,
-                };
+                let delta_up = sample_delta(sent, prev_bytes.map(|(ps, _)| *ps));
+                let delta_down = sample_delta(recv, prev_bytes.map(|(_, pr)| *pr));
                 new_prev.insert(key, (sent, recv));
                 obs.push(ObsConn {
                     pid: row.dwOwningPid,
@@ -753,15 +771,16 @@ pub mod windows {
                     delta_down,
                 });
             }
-
             for row in udp_table_v4() {
+                let (remote, remote_port, state) =
+                    udp_endpoint_v4(row.dwRemoteAddr, row.dwRemotePort);
                 obs.push(ObsConn {
                     pid: row.dwOwningPid,
                     proto: "udp",
                     local_port: port(row.dwLocalPort),
-                    remote: "0.0.0.0".to_string(),
-                    remote_port: 0,
-                    state: "UNCONN".to_string(),
+                    remote,
+                    remote_port,
+                    state: state.to_string(),
                     listen: false,
                     sent: 0,
                     recv: 0,
@@ -773,13 +792,15 @@ pub mod windows {
             }
 
             for row in udp_table_v6() {
+                let (remote, remote_port, state) =
+                    udp_endpoint_v6(row.ucRemoteAddr, row.dwRemotePort);
                 obs.push(ObsConn {
                     pid: row.dwOwningPid,
                     proto: "udp",
                     local_port: port(row.dwLocalPort),
-                    remote: "::".to_string(),
-                    remote_port: 0,
-                    state: "UNCONN".to_string(),
+                    remote,
+                    remote_port,
+                    state: state.to_string(),
                     listen: false,
                     sent: 0,
                     recv: 0,
@@ -789,7 +810,6 @@ pub mod windows {
                     delta_down: 0,
                 });
             }
-
             let names = process_names();
             let mut exe_cache: HashMap<u32, String> = HashMap::new();
             let mut apps: HashMap<String, AppNet> = HashMap::new();
@@ -864,6 +884,7 @@ pub mod windows {
                     .then(a.name.cmp(&b.name))
             });
 
+            self.estats_enabled.retain(|k| new_prev.contains_key(k));
             self.prev = Some((now, new_prev));
 
             Snapshot {
@@ -904,6 +925,69 @@ pub mod windows {
 
         fn counters(&self) -> (u64, u64) {
             (0, 0)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ipv4_decodes_network_byte_order() {
+            assert_eq!(ipv4(0x0100_007f), "127.0.0.1");
+            assert_eq!(ipv4(0x0000_0000), "0.0.0.0");
+        }
+
+        #[test]
+        fn ipv6_formats_loopback() {
+            let mut addr = [0u8; 16];
+            addr[15] = 1;
+            assert_eq!(ipv6(addr), "::1");
+        }
+
+        #[test]
+        fn port_decodes_network_byte_order() {
+            assert_eq!(port(0x5000), 80);
+            assert_eq!(port(0xbb01), 443);
+        }
+
+        #[test]
+        fn tcp_state_maps_codes() {
+            assert_eq!(tcp_state(2), ("LISTEN", true));
+            assert_eq!(tcp_state(5), ("ESTAB", false));
+            assert_eq!(tcp_state(0), ("CLOSED", false));
+        }
+
+        #[test]
+        fn wide_trims_at_nul_and_decodes_utf16() {
+            assert_eq!(wide(&[0x4f60, 0x597d, 0]), "你好");
+            assert_eq!(wide(&[0u16; 0]), "");
+        }
+
+        #[test]
+        fn first_frame_delta_is_zero_like_linux() {
+            assert_eq!(sample_delta(123, None), 0);
+            assert_eq!(sample_delta(123, Some(100)), 23);
+            assert_eq!(sample_delta(40, Some(100)), 0);
+        }
+
+        #[test]
+        fn udp_endpoints_use_real_peer() {
+            assert_eq!(
+                udp_endpoint_v4(0x0100_007f, 0x5000),
+                ("127.0.0.1".to_string(), 80, "ESTAB")
+            );
+            assert_eq!(udp_endpoint_v4(0, 0), ("0.0.0.0".to_string(), 0, "UNCONN"));
+            let mut addr = [0u8; 16];
+            addr[15] = 1;
+            assert_eq!(
+                udp_endpoint_v6(addr, 0x5000),
+                ("::1".to_string(), 80, "ESTAB")
+            );
+            assert_eq!(
+                udp_endpoint_v6([0u8; 16], 0),
+                ("::".to_string(), 0, "UNCONN")
+            );
         }
     }
 }
