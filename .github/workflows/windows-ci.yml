@@ -1,6 +1,6 @@
 name: windows-ci
-# Manual baseline until the Windows port is green. A red run is a finding,
-# not a release failure; record the failing command in the migration notes.
+# Windows 迁移基线。补了 pull_request 触发器与 cargo test，让每个 PR 都跑
+# fmt / clippy / test 三道门。红线 = 发现；不绿不能合。
 on:
   workflow_dispatch:
   push:
@@ -19,4 +19,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo check --offline
+      - run: cargo test

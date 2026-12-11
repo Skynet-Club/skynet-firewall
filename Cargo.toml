@@ -17,17 +17,18 @@ path = "src/bin/fwmon.rs"
 name = "fwhelper"
 path = "src/bin/fwhelper.rs"
 
+[[bin]]
+name = "fwservice"
+path = "src/bin/fwservice.rs"
+
 [dependencies]
-# 用 glow（OpenGL）而不是 eframe 默认的 wgpu：
-# wgpu 后端在多 viewport（主窗 + 火柴盒）下会报字体图集越界并 panic
-# （Queue::write_texture 写到 Y 26..49，目标纹理只有 32 高）。
+# egui 只画界面，跨平台；真正的窗口/事件循环（eframe）在 Linux 才需要。
 egui = "0.36"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Linux 专用：托盘（D-Bus SNI）与界面图标解码。
+# Linux 专用：窗口（glow 渲染）、D-Bus 托盘、图标解码、信号与 uid。
 [target.'cfg(target_os = "linux")'.dependencies]
-# 界面只跑在 Linux；Windows M1 只编译观测后端。
 eframe = { version = "0.36", default-features = false, features = [
     "accesskit",
     "default_fonts",
@@ -37,17 +38,23 @@ eframe = { version = "0.36", default-features = false, features = [
 ] }
 # 托盘：纯 Rust 走 D-Bus StatusNotifierItem，不引 GTK
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+libc = "0.2"
 # 标题栏那个小图标：只要解码一张 64×64 PNG，不值得引 image
 png = "0.17"
-libc = "0.2"
 
-# Windows 专用：观测后端只取 IP Helper / ToolHelp / 进程与安全这几个最小面。
+# Windows 专用：观测（IP Helper/ToolHelp）+ 服务（SCM/命名管道/提权/UAC）。
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }

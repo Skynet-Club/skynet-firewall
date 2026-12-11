@@ -9,8 +9,9 @@
 //!   fwhelper --release         摘掉拦截表、把进程搬回原位（收拾残局）
 //!   fwhelper                   正常服务模式（由 fwmon 用 pkexec 拉起）
 
+use fwcore::model::now_unix;
 #[cfg(target_os = "linux")]
-use fwcore::model::{now_unix, Cmd};
+use fwcore::model::Cmd;
 use fwcore::platform::{backend, Backend};
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, Write};
@@ -55,14 +56,32 @@ fn kill_pids(pids: &[i32], expect_exe: &str) -> Result<(usize, usize), String> {
 
 #[cfg(target_os = "windows")]
 fn main() {
-    // M1：Windows 只观测、不拦截。按同样的 NDJSON 协议每秒输出一份快照，
-    // 让终端里能直接看到真实进程 → 连接 → 字节速率，也为后续接入界面铺路。
+    // Windows 上长驻的高权限角色是服务（fwservice）；fwhelper 保留一次性排障入口。
+    // 观测（M1）与 WFP 阻断（M2）在另一分支实现，这里按 Backend 契约走。
     let args: Vec<String> = std::env::args().collect();
-    let once = args.iter().any(|a| a == "--once");
     let mut be = backend();
+
+    if args.iter().any(|a| a == "--release") {
+        match be.release() {
+            Ok(()) => println!("已全部放行（服务仍在运行）"),
+            Err(e) => {
+                eprintln!("释放失败：{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--dump-counters") {
+        let (p, b) = be.counters();
+        println!("packets={p} bytes={b}");
+        return;
+    }
+
+    let once = args.iter().any(|a| a == "--once");
     loop {
         let mut snap = be.snapshot(0);
-        snap.ts = fwcore::model::now_unix();
+        snap.ts = now_unix();
         if let Ok(line) = serde_json::to_string(&snap) {
             println!("{line}");
         }

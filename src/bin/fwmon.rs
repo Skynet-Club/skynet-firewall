@@ -5,7 +5,8 @@ use fwcore::app::Sentinel;
 
 #[cfg(target_os = "windows")]
 fn main() {
-    eprintln!("天网哨兵 Windows 界面尚未移植（M1 只实现观测后端 fwhelper）");
+    eprintln!("天网哨兵 Windows 界面尚未移植（见 windows-tray-gui 分支）。");
+    eprintln!("后台服务：fwservice install / start；排障：fwhelper --once");
 }
 
 #[cfg(target_os = "linux")]

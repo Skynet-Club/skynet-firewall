@@ -204,15 +204,16 @@ pub mod linux {
 
 #[cfg(target_os = "windows")]
 pub mod windows {
-    //! Windows 观测后端（M1）：只读连接与字节速率，不做任何拦截。
+    //! Windows 观测后端（M1）＋ 服务化骨架（M3）。
     //!
-    //! - 连接清单来自 `GetExtendedTcpTable` / `GetExtendedUdpTable`，自带 pid；
-    //! - pid → 可执行路径走 Toolhelp32 快照 + `QueryFullProcessImageNameW`；
-    //! - TCP 字节速率用 `GetPerTcpConnectionEStats`（IPv4 与 IPv6 各一路）两次采样差分；
-    //! - M1 不碰 WFP：`block` / `unblock` / `set_security_level` 都明确报“M2 未实现”。
+    //! 观测：连接清单来自 `GetExtendedTcpTable` / `GetExtendedUdpTable`（自带 pid），
+    //! pid → 可执行路径走 Toolhelp32 快照 + `QueryFullProcessImageNameW`，TCP 字节速率
+    //! 用 `GetPerTcpConnectionEStats` 两次采样差分；拦截由 `BlockEngine` 落 WFP（M2），
+    //! 当前用 `NullBlockEngine` 占位：`block` / `unblock` / `set_security_level` 明确报“M2 未实现”。
 
     use super::Backend;
     use crate::model::{AppNet, Conn, SecurityLevel, Snapshot};
+    use crate::winconf::Config;
     use std::collections::HashMap;
     use std::mem::size_of;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -276,7 +277,51 @@ pub mod windows {
 
     type EstatsSample = (Instant, HashMap<ConnKey, (u64, u64)>);
 
+    /// M2 要实现的阻断引擎：把「按应用拦 / 解除 / 安全级别 / 全放行 / 计数」落到 WFP。
+    ///
+    /// 与 `Backend` 的语义一一对应，但去掉了观测参数（pids/conns），
+    /// 只留 M2 真正需要的「谁（exe 路径）→ 拦不拦」。M3 用 `NullBlockEngine` 占位。
+    pub trait BlockEngine {
+        /// 按可执行文件路径拦住该应用的所有出站流量。
+        fn block(&mut self, key: &str, exe: &str) -> Result<(), String>;
+        /// 解除该应用的拦截。
+        fn unblock(&mut self, key: &str) -> Result<(), String>;
+        /// 把安全级别落到入站高危端口的拦截上。
+        fn set_security_level(&mut self, level: SecurityLevel) -> Result<(), String>;
+        /// 全放行：清掉所有过滤器（卸载/退出时调用），不留残留。
+        fn release_all(&mut self) -> Result<(), String>;
+        /// 内核记的拦截计数（包数, 字节数）。
+        fn counters(&self) -> (u64, u64);
+    }
+
+    /// M2 落地前用的占位引擎：任何改变都明确报「M2 未实现」，不假装拦住了。
+    #[derive(Default)]
+    pub struct NullBlockEngine;
+
+    impl BlockEngine for NullBlockEngine {
+        fn block(&mut self, _key: &str, _exe: &str) -> Result<(), String> {
+            Err("M2 未实现：Windows 阻断走 WFP，尚未实现".into())
+        }
+        fn unblock(&mut self, _key: &str) -> Result<(), String> {
+            Err("M2 未实现：Windows 阻断走 WFP，尚未实现".into())
+        }
+        fn set_security_level(&mut self, _level: SecurityLevel) -> Result<(), String> {
+            Err("M2 未实现：Windows 安全级别走 WFP，尚未实现".into())
+        }
+        fn release_all(&mut self) -> Result<(), String> {
+            // 没建过任何过滤器，「清干净」就是成功。
+            Ok(())
+        }
+        fn counters(&self) -> (u64, u64) {
+            (0, 0)
+        }
+    }
+
     pub struct WindowsBackend {
+        /// 用户意图（规则 + 级别），落盘在 %ProgramData%。M3 负责持久化，升级不破坏它。
+        config: Config,
+        /// 真正动 WFP 的地方。M3 是 NullBlockEngine，M2 换成真实现。
+        engine: Box<dyn BlockEngine>,
         /// 上一轮 ESTATS 采样：时间点 + 每条连接的累计字节。
         prev: Option<EstatsSample>,
         /// 应用维度的累计字节（只增不减，对齐 Linux 端 total_up / total_down）。
@@ -285,7 +330,14 @@ pub mod windows {
 
     impl WindowsBackend {
         pub fn new() -> Self {
+            Self::with_config(Config::load())
+        }
+
+        /// 用指定配置构造（测试/嵌入式用：指向临时目录，别踩全局 %ProgramData%）。
+        pub fn with_config(config: Config) -> Self {
             Self {
+                config,
+                engine: Box::<NullBlockEngine>::default(),
                 prev: None,
                 totals: HashMap::new(),
             }
@@ -872,8 +924,9 @@ pub mod windows {
                 apps,
                 error: None,
                 notice: None,
-                security_level: SecurityLevel::Low,
-                high_risk_guard: false,
+                rule_count: self.config.rules().len(),
+                security_level: self.config.level(),
+                high_risk_guard: self.config.level() != SecurityLevel::Low,
                 ..Default::default()
             }
         }
@@ -882,28 +935,41 @@ pub mod windows {
             is_elevated()
         }
 
-        fn block(&mut self, _key: &str, _pids: &[i32], _conns: &[Conn]) -> Result<(), String> {
-            Err("M2 未实现：Windows 阻断走 WFP，尚未实现".into())
+        fn block(&mut self, key: &str, _pids: &[i32], _conns: &[Conn]) -> Result<(), String> {
+            // 意图先落盘（升级/重启后仍认得这条规则），实际拦断交给 M2。
+            self.config.add_rule(key);
+            let _ = self.config.save();
+            let exe = key
+                .rsplit_once('#')
+                .map(|(e, _)| e)
+                .unwrap_or(key)
+                .to_string();
+            self.engine.block(key, &exe)
         }
 
-        fn unblock(&mut self, _key: &str) -> Result<(), String> {
-            Err("M2 未实现：Windows 阻断走 WFP，尚未实现".into())
+        fn unblock(&mut self, key: &str) -> Result<(), String> {
+            self.config.remove_rule(key);
+            let _ = self.config.save();
+            self.engine.unblock(key)
         }
 
         fn release(&mut self) -> Result<(), String> {
-            Ok(())
+            // 全放行只清 WFP 过滤器，不清用户意图（rules 保留）。与 Linux 端同语义。
+            self.engine.release_all()
         }
 
-        fn set_security_level(&mut self, _level: SecurityLevel) -> Result<(), String> {
-            Err("M2 未实现：Windows 阻断走 WFP，尚未实现".into())
+        fn set_security_level(&mut self, level: SecurityLevel) -> Result<(), String> {
+            self.config.set_level(level);
+            let _ = self.config.save();
+            self.engine.set_security_level(level)
         }
 
         fn security_level(&self) -> SecurityLevel {
-            SecurityLevel::Low
+            self.config.level()
         }
 
         fn counters(&self) -> (u64, u64) {
-            (0, 0)
+            self.engine.counters()
         }
     }
 }

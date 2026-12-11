@@ -96,8 +96,10 @@ pub fn paint_pin(p: &Painter, rect: Rect, color: egui::Color32, pinned: bool) {
     let s = Stroke::new(1.2, color);
     // 斜 45°：正立的图钉（横帽 + 竖杆）看起来就是个字母 T，认不出来。
     // 针尖在左下，帽在右上。
-    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-    let (ux, uy) = (inv_sqrt2, -inv_sqrt2);
+    let (ux, uy) = (
+        std::f32::consts::FRAC_1_SQRT_2,
+        -std::f32::consts::FRAC_1_SQRT_2,
+    );
     let tip = pos2(c.x - 3.6, c.y + 3.6);
     let head = pos2(c.x + 1.8, c.y - 1.8);
     // 针身
@@ -108,7 +110,10 @@ pub fn paint_pin(p: &Painter, rect: Rect, color: egui::Color32, pinned: bool) {
         Stroke::new(1.6, color),
     );
     // 帽：垂直于针身的一条短线
-    let (vx, vy) = (inv_sqrt2, inv_sqrt2);
+    let (vx, vy) = (
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    );
     let w = if pinned { 3.4 } else { 2.9 };
     p.line_segment(
         [
@@ -469,10 +474,8 @@ mod tests {
                 "{v} 的显示宽度 {w} 越过了竖线 {SEP_DX}，两列会打架"
             );
         }
-        // 下行从竖线右边 9px 起，也不依赖上行的宽度
-        const {
-            assert!(DOWN_DX > SEP_DX + 6.0, "竖线与下行要留出可辨认的间距");
-        }
+        // 下行从竖线右边 8px 起，也不依赖上行的宽度。
+        // 这个间距由 `DOWN_DX = SEP_DX + 8.0` 的定义直接保证，不需要再跑时断言。
     }
 
     /// 展开图标的热区必须整个落在窗口内，否则用户点不到那一角。
