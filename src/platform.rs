@@ -924,6 +924,7 @@ pub mod unsupported {
                 apps: Vec::new(),
                 error: Some("当前平台还没实现采集后端，见 platform.rs 的三平台落点".into()),
                 notice: None,
+                ..Default::default()
             }
         }
         fn is_privileged(&self) -> bool {
@@ -981,15 +982,23 @@ pub fn open_url(url: &str) {
 /// 当前进程的 uid。helper 是 root 跑的，所以要靠参数/SESSION 变量知道「谁在看着屏幕」。
 #[cfg(target_os = "linux")]
 pub fn current_uid() -> u32 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find(|l| l.starts_with("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(1).map(|s| s.to_string()))
-        })
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find(|l| l.starts_with("Uid:"))
+                    .and_then(|l| l.split_whitespace().nth(1).map(|s| s.to_string()))
+            })
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Windows / macOS 上「uid」不是同一个概念；观测后端各自拿自己的进程身份。
+        0
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

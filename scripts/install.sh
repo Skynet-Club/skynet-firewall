@@ -20,7 +20,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-for bin in fwmon fwhelper; do
+for bin in Skynet-Firewall fwhelper; do
   if [ ! -x "$SRC/target/release/$bin" ]; then
     echo "缺 $SRC/target/release/$bin，先 cargo build --release" >&2
     exit 1
@@ -32,7 +32,7 @@ done
 [ -f "$RULES" ] && cp -a "$RULES" "$RULES.bak.$(date +%s)"
 
 install -d -o root -g root -m 0755 "$DEST"
-install -o root -g root -m 0755 "$SRC/target/release/fwmon"    "$DEST/fwmon"
+install -o root -g root -m 0755 "$SRC/target/release/Skynet-Firewall"    "$DEST/Skynet-Firewall"
 install -o root -g root -m 0755 "$SRC/target/release/fwhelper" "$DEST/fwhelper"
 install -o root -g root -m 0644 "$SRC/packaging/club.skynet.fwmon.helper.policy" "$POLICY"
 install -o root -g root -m 0644 "$SRC/packaging/49-skynet-fwmon.rules" "$RULES"
@@ -45,6 +45,6 @@ ls -l "$DEST" | sed 's/^/  /'
 echo "  $POLICY"
 echo "  $RULES"
 echo
-echo "启动：$DEST/fwmon"
+echo "启动：$DEST/Skynet-Firewall"
 echo "免密验证（应在 5 秒内直接返回，不弹密码框）："
 echo "  timeout 5 pkexec $DEST/fwhelper --once >/dev/null && echo 免密成功"

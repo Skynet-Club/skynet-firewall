@@ -101,11 +101,11 @@ macOS 观测靠 `libproc`/`pcblist`，拦截只能走 Network Extension（要签
 
 装完之后直接用安装路径启动，采集器会静默以 root 运行，不再弹密码框：
 
-    /opt/skynet-firewall/fwmon
+    /opt/skynet-firewall/Skynet-Firewall
 
 `./scripts/install.sh` 做三件事：
 
-1. 把 `fwmon` / `fwhelper` 装到 `/opt/skynet-firewall`（root 拥有，你改不了它——这是免密的前提，否则用户可写的二进制会被当成提权跳板）
+1. 把 `Skynet-Firewall` / `fwhelper` 装到 `/opt/skynet-firewall`（root 拥有，你改不了它——这是免密的前提，否则用户可写的二进制会被当成提权跳板）
 2. 装 polkit action `/usr/share/polkit-1/actions/club.skynet.fwmon.helper.policy`，`exec.path` 写死该路径
 3. 装 polkit 规则 `/etc/polkit-1/rules.d/49-skynet-fwmon.rules`：只对本机活跃的 `skynet` 用户放行
 
@@ -118,7 +118,7 @@ macOS 观测靠 `libproc`/`pcblist`，拦截只能走 Network Extension（要签
     sudo rm -rf /opt/skynet-firewall
     sudo systemctl restart polkit
 
-开发时直接跑 `./target/release/fwmon` 也行，但那条路径不在 polkit 白名单里，仍会弹一次授权。
+开发时直接跑 `./target/release/Skynet-Firewall` 也行，但那条路径不在 polkit 白名单里，仍会弹一次授权。
 
 运维 / 排障子命令：
 
@@ -129,11 +129,11 @@ macOS 观测靠 `libproc`/`pcblist`，拦截只能走 Network Extension（要签
 
 QA 旋钮（截图核对用，不设就是正常行为）：
 
-    FWMON_ELEVATE=1 fwmon      # 启动就直接 pkexec 起 root 采集器
-    FWMON_SELECT=curl fwmon    # 启动就选中名为 curl 的应用
-    FWMON_QA_BLINK=1 fwmon     # 把方向灯钉在「正在亮」的亮度上（闪是动态的，静态截图核不了）
-    FWMON_QA_LEVEL=high fwmon  # 把底栏滑块钉在某一档并显示说明（只改显示，不动内核规则）
-    env -u WAYLAND_DISPLAY fwmon   # 强制 X11 窗口（Wayland 下截图工具看不到原生窗口）
+    FWMON_ELEVATE=1 Skynet-Firewall      # 启动就直接 pkexec 起 root 采集器
+    FWMON_SELECT=curl Skynet-Firewall    # 启动就选中名为 curl 的应用
+    FWMON_QA_BLINK=1 Skynet-Firewall     # 把方向灯钉在「正在亮」的亮度上（闪是动态的，静态截图核不了）
+    FWMON_QA_LEVEL=high Skynet-Firewall  # 把底栏滑块钉在某一档并显示说明（只改显示，不动内核规则）
+    env -u WAYLAND_DISPLAY Skynet-Firewall   # 强制 X11 窗口（Wayland 下截图工具看不到原生窗口）
 
 ## 数据准不准
 

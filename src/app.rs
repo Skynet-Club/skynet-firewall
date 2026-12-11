@@ -4,6 +4,8 @@
 //! 900 MB/s 时列不能动——否则整张表每秒都在抖，看着累还容易点错。
 
 use crate::model::{human_bytes, human_rate, AppNet, Cmd, Conn, SecurityLevel, Snapshot};
+#[cfg(not(target_os = "linux"))]
+use crate::platform::Backend;
 use crate::theme;
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2,
@@ -11,8 +13,12 @@ use egui::{
 };
 use std::collections::HashMap;
 use std::io::Write;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::process::{Child, ChildStdin};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Receiver;
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 /// 波形点数 = 60，一秒一个点，正好一分钟满格。
@@ -92,6 +98,10 @@ fn wave_width(avail: f32) -> f32 {
 
 pub struct Sentinel {
     helper: Option<Helper>,
+    /// Windows / macOS：不经过 helper，直接调平台 Backend 的 snapshot。
+    /// Linux 上恒为 None（走 helper 的 NDJSON 通道）。
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    backend: Option<Box<dyn crate::platform::Backend>>,
     snap: Snapshot,
     waves: HashMap<String, Wave>,
     selected: Option<String>,
@@ -101,9 +111,12 @@ pub struct Sentinel {
     /// 「关闭进程」的二次确认：(应用 key, 到期时刻)。3 秒内不再点就失效。
     kill_confirm: Option<(String, std::time::Instant)>,
     /// 采集器挂了之后的自动重连：下次尝试时刻与已试次数（退避用）。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     reconnect_at: Option<std::time::Instant>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     reconnect_tries: u32,
     /// 上次成功启动时是否用了提权，重连时沿用。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     last_elevate: bool,
     /// 搜索词：匹配应用名 / 厂商 / 用户名（大小写不敏感）。
     query: String,
@@ -133,8 +146,8 @@ pub struct Sentinel {
     total: Wave,
     /// 连接区当前页签（tcp / udp）。
     conn_tab: ConnTab,
-    /// 托盘菜单发来的命令。None = 没有托盘（桌面不支持 SNI）。
-    tray_rx: Option<std::sync::mpsc::Receiver<crate::tray::TrayCmd>>,
+    /// 托盘菜单发来的命令。None = 没有托盘（桌面不支持 SNI / Shell_NotifyIcon）。
+    tray: Option<crate::tray::Tray>,
     /// 真的要退出（来自托盘菜单）。关窗口默认只是收到托盘。
     quitting: bool,
     /// QA：到这个时刻自动隐藏一次用户界面（FWMON_QA_HIDE=秒数）
@@ -211,6 +224,7 @@ fn push_point(w: &mut Wave, up: f64, down: f64) {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Helper {
     child: Child,
     stdin: ChildStdin,
@@ -218,6 +232,7 @@ struct Helper {
 }
 
 impl Helper {
+    #[cfg(target_os = "linux")]
     fn spawn(privileged: bool, my_uid: u32) -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let helper = exe
@@ -277,17 +292,6 @@ impl Helper {
 impl Sentinel {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
-        let uid = crate::platform::current_uid();
-        // 默认就走提权：装了 polkit 规则时是静默的，没装才会弹一次密码框。
-        // FWMON_NO_ELEVATE=1 可以关掉（开发时省一次授权）。
-        // FWMON_SELECT=<应用名> 启动就选中它，截图核对用。
-        // 只有 polkit 规则装好了才默认提权：没装就提权等于每次启动弹一次密码框，
-        // 比「安静地只看自己」更烦。装了规则就是静默的，用户不必知道这层。
-        let policy_ready =
-            std::path::Path::new("/usr/share/polkit-1/actions/club.skynet.fwmon.helper.policy")
-                .exists();
-        let want_elevate =
-            policy_ready && std::env::var("FWMON_NO_ELEVATE").ok().as_deref() != Some("1");
         let pinned = std::env::var("FWMON_SELECT").ok().filter(|s| !s.is_empty());
         // QA：FWMON_QA_LEVEL=low|medium|high 把底栏滑块钉在某一档并显示它的说明。
         // 静态截图才核得了（拖动是活的）。只改显示，不动内核规则。
@@ -304,30 +308,12 @@ impl Sentinel {
             Some("medium") => Some(SecurityLevel::Medium),
             _ => None,
         };
-        let (helper, status) = match Helper::spawn(want_elevate, uid) {
-            Ok(h) => (
-                Some(h),
-                if want_elevate {
-                    "采集器以 root 运行，可见全部用户".to_string()
-                } else {
-                    "未授权，只能看到自己的进程".to_string()
-                },
-            ),
-            // 提权被拒（用户点了取消、或没装 polkit 规则）：退回只看自己，
-            // 不能因为这个让整个界面起不来。
-            Err(_) if want_elevate => match Helper::spawn(false, uid) {
-                Ok(h) => (
-                    Some(h),
-                    "未授权，只能看到自己的进程（可点右上角「授权查看全部」重试）".to_string(),
-                ),
-                Err(e2) => (None, e2),
-            },
-            Err(e) => (None, e),
-        };
+        let (helper, backend, status, last_elevate, snap) = Self::platform_launch();
         Self {
             pinned,
             helper,
-            snap: Snapshot::default(),
+            backend,
+            snap,
             waves: HashMap::new(),
             selected: None,
             status,
@@ -335,7 +321,7 @@ impl Sentinel {
             kill_confirm: None,
             reconnect_at: None,
             reconnect_tries: 0,
-            last_elevate: want_elevate,
+            last_elevate,
             query: String::new(),
             only_active: false,
             only_others: false,
@@ -348,7 +334,7 @@ impl Sentinel {
             user_picked: false,
             total: Wave::default(),
             conn_tab: ConnTab::default(),
-            tray_rx: None,
+            tray: None,
             quitting: false,
             qa_box_at: qa_box
                 .then(|| std::time::Instant::now() + std::time::Duration::from_secs(4)),
@@ -389,6 +375,7 @@ impl Sentinel {
     pub(crate) fn for_test(snap: Snapshot) -> Self {
         Self {
             helper: None,
+            backend: None,
             snap,
             waves: HashMap::new(),
             selected: None,
@@ -411,7 +398,7 @@ impl Sentinel {
             pinned: None,
             total: Wave::default(),
             conn_tab: ConnTab::default(),
-            tray_rx: None,
+            tray: None,
             quitting: false,
             // 测试里不读环境变量：同一份代码要跑出同样的行为
             qa_hide_at: None,
@@ -439,8 +426,8 @@ impl Sentinel {
     }
 
     /// 托盘起好了，把命令通道接进来。
-    pub fn attach_tray(&mut self, rx: Option<std::sync::mpsc::Receiver<crate::tray::TrayCmd>>) {
-        self.tray_rx = rx;
+    pub fn attach_tray(&mut self, tray: Option<crate::tray::Tray>) {
+        self.tray = tray;
     }
 
     /// 关窗口该干什么。有托盘就收进去，没托盘只能退出——
@@ -453,7 +440,7 @@ impl Sentinel {
         // 真要退出：浮窗右键 →「退出天网哨兵」，或托盘菜单，或 Ctrl+Q。
         if self.quitting {
             CloseAction::Exit
-        } else if self.tray_rx.is_some() || self.mini_mode {
+        } else if self.tray.is_some() || self.mini_mode {
             CloseAction::Hide
         } else {
             CloseAction::Exit
@@ -492,7 +479,7 @@ impl Sentinel {
     /// - Wayland 下独立窗口不能定位、不能置顶（协议层没有这两个能力），会被任何原生窗口盖住；
     /// - egui + wgpu 在多 viewport 下字体图集会越界，直接 panic；
     /// - 独立窗口的 `Minimized(false)` 还原不可靠，切回大窗时可能只剩空白。
-    /// 缩放同一个窗口之后，这三个问题一起消失——窗口尺寸在 Wayland 是允许改的。
+    ///   缩放同一个窗口之后，这三个问题一起消失——窗口尺寸在 Wayland 是允许改的。
     fn enter_mini(&mut self, ctx: &egui::Context) {
         if self.mini_mode {
             return;
@@ -702,13 +689,15 @@ impl Sentinel {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
-        // 先把命令收出来，别在持有 self.tray_rx 借用的时候调 &mut self 的方法
+        // 先把命令收出来，别在持有 self.tray 借用的时候调 &mut self 的方法
         let mut cmds = Vec::new();
-        if let Some(rx) = self.tray_rx.as_ref() {
-            for _ in 0..8 {
-                match rx.try_recv() {
-                    Ok(c) => cmds.push(c),
-                    Err(_) => break,
+        if let Some(tray) = self.tray.as_ref() {
+            if let Some(rx) = tray.receiver() {
+                for _ in 0..8 {
+                    match rx.try_recv() {
+                        Ok(c) => cmds.push(c),
+                        Err(_) => break,
+                    }
                 }
             }
         }
@@ -734,6 +723,8 @@ impl Sentinel {
         eprintln!("退出：命令已发给采集器，用时 {:?}", t0.elapsed());
         // 先注销托盘再关窗口：D-Bus 上的 SNI 名字不清掉，桌面的运行点会一直留着
         crate::tray::shutdown_tray();
+        // Windows 的图标挂在 Tray 句柄上，drop 掉它 Shell_NotifyIcon 才会摘图标。
+        self.tray = None;
         eprintln!("退出：托盘已处理，用时 {:?}", t0.elapsed());
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         eprintln!("退出：已发 Close，用时 {:?}", t0.elapsed());
@@ -792,66 +783,7 @@ impl Sentinel {
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
-        let mut got = false;
-        let mut lines: Vec<String> = Vec::new();
-        let mut gone = false;
-        if let Some(h) = self.helper.as_mut() {
-            loop {
-                match h.rx.try_recv() {
-                    Ok(line) => lines.push(line),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        gone = true;
-                        break;
-                    }
-                }
-            }
-        }
-        for line in lines {
-            if let Ok(snap) = serde_json::from_str::<Snapshot>(&line) {
-                if snap.ts != self.last_snap_ts {
-                    self.last_snap_ts = snap.ts;
-                    self.push_waves(&snap);
-                    // 每秒推进一格「新建连接」窗口；消失的应用顺手清掉，不攒垃圾
-                    for a in &snap.apps {
-                        self.conn_rings
-                            .entry(a.key.clone())
-                            .or_default()
-                            .push(a.connects_per_sec);
-                    }
-                    let live: Vec<String> = snap.apps.iter().map(|a| a.key.clone()).collect();
-                    self.conn_rings.retain(|k, _| live.contains(k));
-                    got = true;
-                }
-                // helper 是 root，它的成功/失败界面看不到，只能靠这条通道回传。
-                if let Some(n) = &snap.notice {
-                    let color = if n.contains("失败") {
-                        theme::DANGER
-                    } else {
-                        theme::OK
-                    };
-                    self.notice = Some((n.clone(), color));
-                }
-                self.snap = snap;
-            }
-        }
-        if gone {
-            // 必须收割一次，否则子进程会变成僵尸挂在进程表里。
-            // 先 kill 再 wait：管道关了但进程还活着时，直接 wait 会卡住 UI 线程。
-            if let Some(mut dead) = self.helper.take() {
-                let _ = dead.child.kill();
-                let _ = dead.child.wait();
-            }
-            if self.reconnect_at.is_none() {
-                self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(1));
-                self.reconnect_tries = 0;
-            }
-            self.status = "采集器断开，正在重连…".into();
-        }
-        if got {
-            ctx.request_repaint();
-            self.update_blink();
-        }
+        self.pump_platform(ctx);
 
         // 安全级别：服务端回显了就对回来；还没回显时先信本地（拖动要即时反馈）
         if let Some(p) = self.level_pending {
@@ -979,30 +911,7 @@ impl Sentinel {
     /// 以前只会把底栏改成「已退出」，数据停在最后一帧——看着像卡死，
     /// 而规则可能还在生效，用户完全不知道。现在按 1/2/4/8…30 秒退避重试。
     fn try_reconnect(&mut self) {
-        let Some(at) = self.reconnect_at else { return };
-        if std::time::Instant::now() < at {
-            return;
-        }
-        let uid = crate::platform::current_uid();
-        match Helper::spawn(self.last_elevate, uid) {
-            Ok(h) => {
-                self.helper = Some(h);
-                self.reconnect_at = None;
-                self.reconnect_tries = 0;
-                self.notice = Some(("采集器已重新连上".into(), theme::OK));
-                self.status = if self.last_elevate {
-                    "采集器以 root 运行，可见全部用户".into()
-                } else {
-                    "采集器已启动".into()
-                };
-            }
-            Err(e) => {
-                self.reconnect_tries = self.reconnect_tries.saturating_add(1);
-                let secs = (1u64 << self.reconnect_tries.min(4)).min(30);
-                self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(secs));
-                self.status = format!("采集器断开，{secs} 秒后重试（{e}）");
-            }
-        }
+        self.try_reconnect_platform();
     }
 
     /// 决定当前选中哪一行。抽出来是为了能直接测——这里曾经有个 bug：
@@ -1327,16 +1236,16 @@ impl Sentinel {
                             ));
                         }
 
-                        if !self.snap.privileged && self.snap.error.is_none() {
-                            if ui
+                        if !self.snap.privileged
+                            && self.snap.error.is_none()
+                            && ui
                                 .add(
                                     Button::new(RichText::new("授权查看全部").size(11.5))
                                         .min_size(vec2(110.0, 24.0)),
                                 )
                                 .clicked()
-                            {
-                                self.elevate();
-                            }
+                        {
+                            self.elevate();
                         }
                     });
                 });
@@ -1344,22 +1253,7 @@ impl Sentinel {
     }
 
     fn elevate(&mut self) {
-        if let Some(old) = self.helper.as_mut() {
-            let _ = old.send(&Cmd::Release);
-            let _ = old.send(&Cmd::Quit);
-            let _ = old.child.kill();
-        }
-        self.helper = None;
-        let uid = crate::platform::current_uid();
-        match Helper::spawn(true, uid) {
-            Ok(h) => {
-                self.status = "采集器以 root 运行，可见全部用户".into();
-                self.helper = Some(h);
-                self.last_elevate = true;
-                self.reconnect_at = None;
-            }
-            Err(e) => self.notice = Some((format!("授权失败：{e}"), theme::DANGER)),
-        }
+        self.elevate_platform();
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui) {
@@ -1724,7 +1618,7 @@ impl Sentinel {
             .frame(
                 Frame::NONE
                     .fill(theme::DOCK)
-                    .inner_margin(Margin::symmetric(12, 12))
+                    .inner_margin(Margin::symmetric(DETAIL_MARGIN, DETAIL_MARGIN))
                     .stroke(Stroke::new(1.0, theme::SEP)),
             )
             .show(ui, |ui| {
@@ -1953,9 +1847,27 @@ impl Sentinel {
                     ConnTab::Udp => "  没有 udp 连接",
                 };
 
+                // 「另有 N 条超出上限」这句说明要放在 terminal 上面：
+                // terminal 是详情卡的底部面板，得贴住详情卡的下缘，下面不再挂东西。
+                if app.conn_list.len() < app.conns {
+                    ui.label(
+                        RichText::new(format!(
+                            "另有 {} 条超出上限未采集",
+                            app.conns - app.conn_list.len()
+                        ))
+                        .monospace()
+                        .size(10.0)
+                        .color(MATRIX_DIM),
+                    );
+                    ui.add_space(4.0);
+                }
+
                 // 高度写死：空列表也要占同样一块地方。
                 // 原来「没连接」走的是另一条分支、只画一行提示，窗体当场塌成一行高；
                 // 于是在应用之间切来切去时这块忽高忽低，整张详情卡跟着上下跳。
+                // 把 terminal 推到剩余空间的底部：上面这段 spacer 吃掉「内容到详情卡下缘」
+                // 之间的空档，让 terminal 底边与左右一样只留 DETAIL_MARGIN，不再悬空。
+                ui.add_space((ui.available_height() - TERM_FRAME_H).max(0.0));
                 terminal_frame().show(ui, |ui| {
                     ui.set_min_height(TERM_BODY_H);
                     ui.set_max_height(TERM_BODY_H);
@@ -1981,17 +1893,6 @@ impl Sentinel {
                             });
                     }
                 });
-                if app.conn_list.len() < app.conns {
-                    ui.label(
-                        RichText::new(format!(
-                            "另有 {} 条超出上限未采集",
-                            app.conns - app.conn_list.len()
-                        ))
-                        .monospace()
-                        .size(10.0)
-                        .color(MATRIX_DIM),
-                    );
-                }
             });
 
         // 闭包内只置标志，动作在这里做：避免在 UI 闭包里反复借 self。
@@ -2022,6 +1923,201 @@ impl Sentinel {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+impl Sentinel {
+    /// 平台启动：拉取 helper，返回（helper, backend, 状态文案, 是否提权, 初始快照）。
+    fn platform_launch() -> (
+        Option<Helper>,
+        Option<Box<dyn crate::platform::Backend>>,
+        String,
+        bool,
+        Snapshot,
+    ) {
+        let uid = crate::platform::current_uid();
+        // 默认就走提权：装了 polkit 规则时是静默的，没装才会弹一次密码框。
+        // FWMON_NO_ELEVATE=1 可以关掉（开发时省一次授权）。
+        // 只有 polkit 规则装好了才默认提权：没装就提权等于每次启动弹一次密码框，
+        // 比「安静地只看自己」更烦。装了规则就是静默的，用户不必知道这层。
+        let policy_ready =
+            std::path::Path::new("/usr/share/polkit-1/actions/club.skynet.fwmon.helper.policy")
+                .exists();
+        let want_elevate =
+            policy_ready && std::env::var("FWMON_NO_ELEVATE").ok().as_deref() != Some("1");
+        let (h, status) = match Helper::spawn(want_elevate, uid) {
+            Ok(h) => (
+                Some(h),
+                if want_elevate {
+                    "采集器以 root 运行，可见全部用户".to_string()
+                } else {
+                    "未授权，只能看到自己的进程".to_string()
+                },
+            ),
+            // 提权被拒（用户点了取消、或没装 polkit 规则）：退回只看自己，
+            // 不能因为这个让整个界面起不来。
+            Err(_) if want_elevate => match Helper::spawn(false, uid) {
+                Ok(h) => (
+                    Some(h),
+                    "未授权，只能看到自己的进程（可点右上角「授权查看全部」重试）".to_string(),
+                ),
+                Err(e2) => (None, e2),
+            },
+            Err(e) => (None, e),
+        };
+        (h, None, status, want_elevate, Snapshot::default())
+    }
+
+    fn pump_platform(&mut self, ctx: &egui::Context) {
+        let mut got = false;
+        let mut lines: Vec<String> = Vec::new();
+        let mut gone = false;
+        if let Some(h) = self.helper.as_mut() {
+            loop {
+                match h.rx.try_recv() {
+                    Ok(line) => lines.push(line),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for line in lines {
+            if let Ok(snap) = serde_json::from_str::<Snapshot>(&line) {
+                if snap.ts != self.last_snap_ts {
+                    self.last_snap_ts = snap.ts;
+                    self.push_waves(&snap);
+                    // 每秒推进一格「新建连接」窗口；消失的应用顺手清掉，不攒垃圾
+                    for a in &snap.apps {
+                        self.conn_rings
+                            .entry(a.key.clone())
+                            .or_default()
+                            .push(a.connects_per_sec);
+                    }
+                    let live: Vec<String> = snap.apps.iter().map(|a| a.key.clone()).collect();
+                    self.conn_rings.retain(|k, _| live.contains(k));
+                    got = true;
+                }
+                // helper 是 root，它的成功/失败界面看不到，只能靠这条通道回传。
+                if let Some(n) = &snap.notice {
+                    let color = if n.contains("失败") {
+                        theme::DANGER
+                    } else {
+                        theme::OK
+                    };
+                    self.notice = Some((n.clone(), color));
+                }
+                self.snap = snap;
+            }
+        }
+        if gone {
+            // 必须收割一次，否则子进程会变成僵尸挂在进程表里。
+            // 先 kill 再 wait：管道关了但进程还活着时，直接 wait 会卡住 UI 线程。
+            if let Some(mut dead) = self.helper.take() {
+                let _ = dead.child.kill();
+                let _ = dead.child.wait();
+            }
+            if self.reconnect_at.is_none() {
+                self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(1));
+                self.reconnect_tries = 0;
+            }
+            self.status = "采集器断开，正在重连…".into();
+        }
+        if got {
+            ctx.request_repaint();
+            self.update_blink();
+        }
+    }
+
+    fn try_reconnect_platform(&mut self) {
+        let Some(at) = self.reconnect_at else { return };
+        if std::time::Instant::now() < at {
+            return;
+        }
+        let uid = crate::platform::current_uid();
+        match Helper::spawn(self.last_elevate, uid) {
+            Ok(h) => {
+                self.helper = Some(h);
+                self.reconnect_at = None;
+                self.reconnect_tries = 0;
+                self.notice = Some(("采集器已重新连上".into(), theme::OK));
+                self.status = if self.last_elevate {
+                    "采集器以 root 运行，可见全部用户".into()
+                } else {
+                    "采集器已启动".into()
+                };
+            }
+            Err(e) => {
+                self.reconnect_tries = self.reconnect_tries.saturating_add(1);
+                let secs = (1u64 << self.reconnect_tries.min(4)).min(30);
+                self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(secs));
+                self.status = format!("采集器断开，{secs} 秒后重试（{e}）");
+            }
+        }
+    }
+
+    fn elevate_platform(&mut self) {
+        if let Some(old) = self.helper.as_mut() {
+            let _ = old.send(&Cmd::Release);
+            let _ = old.send(&Cmd::Quit);
+            let _ = old.child.kill();
+        }
+        self.helper = None;
+        let uid = crate::platform::current_uid();
+        match Helper::spawn(true, uid) {
+            Ok(h) => {
+                self.status = "采集器以 root 运行，可见全部用户".into();
+                self.helper = Some(h);
+                self.last_elevate = true;
+                self.reconnect_at = None;
+            }
+            Err(e) => self.notice = Some((format!("授权失败：{e}"), theme::DANGER)),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Sentinel {
+    /// 平台启动：直接拉 M1 观测后端，返回（helper, backend, 状态文案, 是否提权, 初始快照）。
+    fn platform_launch() -> (
+        Option<Helper>,
+        Option<Box<dyn crate::platform::Backend>>,
+        String,
+        bool,
+        Snapshot,
+    ) {
+        let mut be = crate::platform::backend();
+        let mut snap = be.snapshot(0);
+        snap.ts = crate::model::now_unix();
+        (
+            None,
+            Some(Box::new(be)),
+            "Windows 观测后端已连接".to_string(),
+            false,
+            snap,
+        )
+    }
+
+    fn pump_platform(&mut self, ctx: &egui::Context) {
+        if let Some(be) = self.backend.as_mut() {
+            let ts = crate::model::now_unix();
+            if ts != self.last_snap_ts {
+                let mut snap = be.snapshot(0);
+                snap.ts = ts;
+                self.last_snap_ts = ts;
+                self.push_waves(&snap);
+                self.snap = snap;
+                ctx.request_repaint();
+                self.update_blink();
+            }
+        }
+    }
+
+    fn try_reconnect_platform(&mut self) {}
+
+    fn elevate_platform(&mut self) {}
 }
 
 /// 把窗口「收进托盘」——Wayland 上其实是最小化。
@@ -2214,6 +2310,7 @@ fn sort_mark(p: &egui::Painter, x: f32, y: f32, ascending: bool, color: Color32)
     p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cell_text(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32, right: bool, size: f32) {
     let (pos, align) = if right {
         (pos2(x + w, y), Align2::RIGHT_CENTER)
@@ -2428,8 +2525,8 @@ fn short_exe(exe: &str) -> String {
 fn terminal_frame() -> Frame {
     Frame::NONE
         .fill(MATRIX_BG)
-        .stroke(Stroke::new(1.0, MATRIX_DIM.gamma_multiply(0.55)))
-        .inner_margin(Margin::symmetric(7, 6))
+        .stroke(Stroke::new(TERM_STROKE_W, MATRIX_DIM.gamma_multiply(0.55)))
+        .inner_margin(Margin::symmetric(TERM_PAD_X, TERM_PAD_Y))
 }
 
 /// 「关闭进程」的二次确认状态机。
@@ -2775,7 +2872,7 @@ fn level_switch(ui: &mut Ui, cur: SecurityLevel) -> Option<SecurityLevel> {
 fn sort_apps(list: &mut [&AppNet], by: SortBy, frozen: &HashMap<String, f64>) {
     match by {
         SortBy::Flow => {}
-        SortBy::Name => list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        SortBy::Name => list.sort_by_key(|a| a.name.to_lowercase()),
         // 用点表头那一刻冻下来的值排序，不用实时 bps：实时值每秒都在变，
         // 行序跟着跳，用户点按钮时会点到已经移位的那一行。
         // 点之后才出现的应用不在冻结表里，退回它自己的实时值（只影响新行插在哪）。
@@ -2923,12 +3020,24 @@ fn rate_short(bps: f64) -> String {
     }
 }
 
+/// 详情卡内容到卡片边缘的留白。左右与底部用同一个值，
+/// terminal 的左右边距（详情卡 margin 12）与底边距才对齐。
+const DETAIL_MARGIN: i8 = 12;
+
 /// 连接行的列布局（相对终端内容左缘）。绘制与测试共用同一组数：
 /// 改这里就等于改「哪一列在哪」，不会出现测试和实际各说各话。
 /// 连接行行高，以及终端窗体的固定内容高度（12 行）。
 /// 19.5 逻辑像素一行——再密一点在 2x 屏上就分不清行界。
 const CONN_ROW_H: f32 = 13.0;
 const TERM_BODY_H: f32 = CONN_ROW_H * 12.0;
+
+/// terminal 窗体的内边距与描边宽度。
+/// TERM_FRAME_H 是窗体在详情卡里实际占掉的高度：内容 12 行 +
+/// 上下内边距 6+6 + 上下描边 1+1，底部 spacer 拿它反推该留多少空档。
+const TERM_PAD_X: i8 = 7;
+const TERM_PAD_Y: i8 = 6;
+const TERM_STROKE_W: f32 = 1.0;
+const TERM_FRAME_H: f32 = TERM_BODY_H + TERM_PAD_Y as f32 * 2.0 + TERM_STROKE_W * 2.0;
 
 const PEER_X: f32 = 48.0;
 const PEER_W: f32 = 96.0;
@@ -3143,6 +3252,7 @@ mod tests {
     /// 字段定长：对端最多 21 字符、状态最多 6 字符，否则竖列会歪。
     /// 连接行的列不许互相压盖：这是「详情卡错位」的直接判据。
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn conn_row_columns_do_not_overlap() {
         // 对端列结束 + 2px 间隙之后才是状态列，状态列结束之后才是速率列
         assert!(
@@ -3170,6 +3280,31 @@ mod tests {
         let out = fit_text("CLOSEW", STATE_W, 10.5);
         let w: f32 = out.chars().map(|c| char_w(c, 10.5)).sum();
         assert!(w <= STATE_W, "状态 {out} 超宽 {w} > {STATE_W}");
+    }
+
+    /// TERM_FRAME_H 是底部 spacer 反推「该留多少空档」的依据，必须和
+    /// terminal_frame().show 实际占掉的高度一致，否则底边距会对不齐。
+    #[test]
+    fn terminal_frame_height_matches_constant() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 400.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let resp = terminal_frame().show(ui, |ui| {
+                ui.set_min_height(TERM_BODY_H);
+                ui.set_max_height(TERM_BODY_H);
+                ui.label(RichText::new("x").monospace());
+            });
+            assert_eq!(
+                resp.response.rect.height(),
+                TERM_FRAME_H,
+                "terminal 窗体高度必须与 spacer 反推用的常量一致"
+            );
+        });
+        // 测试里没人上传贴图，不清掉会在 Drop 时断言 panic
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -3292,7 +3427,7 @@ mod tests {
     #[test]
     fn close_hides_when_tray_or_mini_mode_exists() {
         let mut app = Sentinel::for_test(Snapshot::default());
-        app.tray_rx = None;
+        app.tray = None;
         // 无托盘、大窗形态：没有任何常驻入口 → 只能退出
         assert_eq!(
             app.close_action(),
@@ -3311,7 +3446,7 @@ mod tests {
 
         // 有托盘（大窗形态也一样收进去）
         let (_tx, rx) = std::sync::mpsc::channel();
-        app.tray_rx = Some(rx);
+        app.tray = Some(crate::tray::Tray::for_test(rx));
         assert_eq!(app.close_action(), CloseAction::Hide, "有托盘时应收进去");
 
         // 托盘菜单点了退出
@@ -3656,11 +3791,11 @@ mod tests {
         let a = mk(1000, 900.0, 10.0);
         let b = mk(2000, 10.0, 900.0);
 
-        let mut v = vec![a.clone(), b.clone()];
+        let mut v = [a.clone(), b.clone()];
         v.sort_by(|x, y| y.up_bps.total_cmp(&x.up_bps));
         assert_eq!(v[0].local_port, 1000, "按上行排时上传猛的在前");
 
-        let mut v2 = vec![a, b];
+        let mut v2 = [a, b];
         v2.sort_by(|x, y| y.down_bps.total_cmp(&x.down_bps));
         assert_eq!(v2[0].local_port, 2000, "按下行排时下载猛的在前");
 

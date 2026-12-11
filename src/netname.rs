@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -115,7 +116,9 @@ impl NameCache {
 /// 拆一个 IP 包，返回（源, 目, 协议, 源端口, 目的端口, L4 载荷）。
 ///
 /// 用 AF_PACKET + SOCK_DGRAM 抓，链路层头已被内核剥掉，这里从 IP 头开始。
-pub fn ip_payload(buf: &[u8]) -> Option<(IpAddr, IpAddr, u8, u16, u16, &[u8])> {
+type IpPayload<'a> = (IpAddr, IpAddr, u8, u16, u16, &'a [u8]);
+
+pub fn ip_payload(buf: &[u8]) -> Option<IpPayload<'_>> {
     let ver = buf.first()? >> 4;
     match ver {
         4 => {
@@ -413,6 +416,7 @@ pub fn observe(buf: &[u8], cache: &mut NameCache) {
 }
 
 /// 起抓包线程。只有 root（CAP_NET_RAW）能成功，失败返回原因让界面如实显示。
+#[cfg(target_os = "linux")]
 pub fn spawn(cache: Arc<Mutex<NameCache>>) -> Result<(), String> {
     let proto = (libc::ETH_P_ALL as u16).to_be() as i32;
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, proto) };

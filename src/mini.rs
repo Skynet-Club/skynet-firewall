@@ -460,6 +460,7 @@ mod tests {
 
     /// 两列位置是常量，不随数值宽度变化——「数字窜动」的反面就是这条断言。
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn value_columns_ignore_the_number_width() {
         // 最长会出现的数值（"999.9K" 六个字符）加上箭头，必须还在竖线左边
         for v in [0.0, 999.0, 1234.0, 999_900.0, 9_900_000.0] {

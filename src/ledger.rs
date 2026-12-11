@@ -178,7 +178,7 @@ impl Ledger {
             .into_iter()
             .map(|(k, (name, up, down))| (k, name, up, down))
             .collect();
-        v.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)));
+        v.sort_by_key(|a| std::cmp::Reverse(a.2 + a.3));
         v
     }
 
@@ -210,6 +210,7 @@ impl Ledger {
 ///
 /// 用 libc 的 localtime_r 而不是自己算：账本是给人看的，写 UTC 他要自己换算，
 /// 而 +8 硬编码在夏令时国家就是错的。
+#[cfg(target_os = "linux")]
 pub fn fmt_time(ts: u64) -> String {
     let t = ts as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -225,6 +226,34 @@ pub fn fmt_time(ts: u64) -> String {
         tm.tm_hour,
         tm.tm_min
     )
+}
+
+/// 非 Linux 平台暂不落账本（Windows 后端由 M1 并行实现），给一个确定的 UTC 时间。
+/// 形状与 Linux 的本地时间一致（`YYYY-MM-DD HH:MM`），便于同一条测试校验。
+#[cfg(not(target_os = "linux"))]
+pub fn fmt_time(ts: u64) -> String {
+    let secs = ts % 86_400;
+    let (y, m, d) = civil_from_days((ts / 86_400) as i64);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+/// Unix 天数 → (年, 月, 日)。Howard Hinnant 的 civil_from_days 算法。
+#[cfg(not(target_os = "linux"))]
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// 解析 JSONL：坏行跳过。
@@ -248,25 +277,22 @@ pub fn flow_deltas(
 ) -> Vec<(String, String, String, u64, u64, u64)> {
     let mut out = Vec::new();
     for a in apps {
-        match prev.get(&a.key).copied() {
-            Some((pu, pd)) => {
-                let du = a.total_up.saturating_sub(pu);
-                let dd = a.total_down.saturating_sub(pd);
-                // 连接事件不是累计值，没法差分：它就是「这一秒新建了几个」，直接带上
-                if du > 0 || dd > 0 || a.connects_per_sec > 0 {
-                    out.push((
-                        a.key.clone(),
-                        a.name.clone(),
-                        a.session.clone(),
-                        du,
-                        dd,
-                        a.connects_per_sec,
-                    ));
-                }
+        if let Some((pu, pd)) = prev.get(&a.key).copied() {
+            let du = a.total_up.saturating_sub(pu);
+            let dd = a.total_down.saturating_sub(pd);
+            // 连接事件不是累计值，没法差分：它就是「这一秒新建了几个」，直接带上
+            if du > 0 || dd > 0 || a.connects_per_sec > 0 {
+                out.push((
+                    a.key.clone(),
+                    a.name.clone(),
+                    a.session.clone(),
+                    du,
+                    dd,
+                    a.connects_per_sec,
+                ));
             }
-            // 首次见到这个应用：只立基线
-            None => {}
         }
+        // 首次见到这个应用：只立基线，不记流量。
         prev.insert(a.key.clone(), (a.total_up, a.total_down));
     }
     out
