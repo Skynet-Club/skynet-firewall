@@ -5,6 +5,8 @@ on:
   workflow_dispatch:
   push:
     branches: [windows-port]
+  pull_request:
+    branches: [windows-port]
 
 jobs:
   windows:

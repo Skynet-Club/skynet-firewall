@@ -5,15 +5,22 @@
 //!
 //! 平台分工写在 `platform` 里：Linux 已实现，Windows / macOS 只留接口与落点说明。
 
+#[cfg(target_os = "linux")]
 pub mod app;
+#[cfg(target_os = "linux")]
 pub mod ebpf;
+#[cfg(target_os = "linux")]
 pub mod guard;
+#[cfg(target_os = "linux")]
 pub mod ledger;
 pub mod mini;
 pub mod model;
+#[cfg(target_os = "linux")]
 pub mod netname;
 pub mod platform;
+#[cfg(target_os = "linux")]
 pub mod sample;
 pub mod theme;
+#[cfg(target_os = "linux")]
 pub mod tray;
 pub mod vendor;

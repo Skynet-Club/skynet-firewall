@@ -1,7 +1,14 @@
 //! fwmon — 天网哨兵的主界面。以用户身份运行，采集与拦截交给 fwhelper。
 
+#[cfg(target_os = "linux")]
 use fwcore::app::Sentinel;
 
+#[cfg(target_os = "windows")]
+fn main() {
+    eprintln!("天网哨兵 Windows 界面尚未移植（M1 只实现观测后端 fwhelper）");
+}
+
+#[cfg(target_os = "linux")]
 fn main() -> eframe::Result {
     // 账本查询模式：不开窗口、不抢单实例锁（账本文件是 644，普通用户读得到）。
     if let Some(code) = ledger_cli() {
@@ -14,8 +21,6 @@ fn main() -> eframe::Result {
         eprintln!("天网哨兵已在运行，已唤回它的窗口");
         return Ok(());
     }
-
-
 
     let options = eframe::NativeOptions {
         // 显式指定 glow：默认（wgpu）在多 viewport 下会 panic（字体图集越界）
@@ -61,6 +66,7 @@ fn main() -> eframe::Result {
 /// `fwmon --ledger-top 24h` / `fwmon --ledger-tail 20`
 ///
 /// 账本在 /var/lib/skynet-firewall/ledger/（root 写、644 可读），所以查历史不需要提权。
+#[cfg(target_os = "linux")]
 fn ledger_cli() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| -> Option<String> {
@@ -105,7 +111,8 @@ fn ledger_cli() -> Option<i32> {
         );
         // 同一个程序被两个用户跑（/usr/bin/python3.14 的 1000 与 1001）会在表里出现两行
         // 一模一样的名字，必须把 uid 标出来，否则看着像重复记账。
-        let mut name_count: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut name_count: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         for (_k, name, _, _) in &rows {
             *name_count.entry(name.as_str()).or_default() += 1;
         }
@@ -145,7 +152,13 @@ fn ledger_cli() -> Option<i32> {
         for r in recs {
             match r {
                 fwcore::ledger::Record::Action {
-                    ts, actor, what, target, detail, ok, ..
+                    ts,
+                    actor,
+                    what,
+                    target,
+                    detail,
+                    ok,
+                    ..
                 } => println!(
                     "{}  {}  {:<8} {:<32} {}  {}",
                     fwcore::ledger::fmt_time(ts),
@@ -155,7 +168,9 @@ fn ledger_cli() -> Option<i32> {
                     if ok { "成功" } else { "失败" },
                     detail
                 ),
-                fwcore::ledger::Record::Flow { ts, name, up, down, .. } => println!(
+                fwcore::ledger::Record::Flow {
+                    ts, name, up, down, ..
+                } => println!(
                     "{}  流量    {:<8} {:<32} ↑{} ↓{}",
                     fwcore::ledger::fmt_time(ts),
                     "flow",
@@ -171,6 +186,7 @@ fn ledger_cli() -> Option<i32> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn parse_span(s: &str) -> Option<u64> {
     let s = s.trim();
     let (num, mul) = match s.chars().last()? {
@@ -182,6 +198,7 @@ fn parse_span(s: &str) -> Option<u64> {
     num.parse::<u64>().ok().map(|n| n * mul)
 }
 
+#[cfg(target_os = "linux")]
 fn human(n: u64) -> String {
     const K: f64 = 1024.0;
     let f = n as f64;
@@ -196,6 +213,7 @@ fn human(n: u64) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn short(s: &str, w: usize) -> String {
     if disp_width(s) <= w {
         return s.to_string();
@@ -214,10 +232,12 @@ fn short(s: &str, w: usize) -> String {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn disp_width(s: &str) -> usize {
     s.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum()
 }
 
+#[cfg(target_os = "linux")]
 fn is_wide(c: char) -> bool {
     matches!(c as u32,
         0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 |
@@ -225,10 +245,12 @@ fn is_wide(c: char) -> bool {
         0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
 }
 
+#[cfg(target_os = "linux")]
 fn pad(s: &str, w: usize) -> String {
     format!("{}{}", s, " ".repeat(w.saturating_sub(disp_width(s))))
 }
 
+#[cfg(target_os = "linux")]
 fn pad_l(s: &str, w: usize) -> String {
     format!("{}{}", " ".repeat(w.saturating_sub(disp_width(s))), s)
 }

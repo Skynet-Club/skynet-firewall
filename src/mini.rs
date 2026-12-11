@@ -96,15 +96,19 @@ pub fn paint_pin(p: &Painter, rect: Rect, color: egui::Color32, pinned: bool) {
     let s = Stroke::new(1.2, color);
     // 斜 45°：正立的图钉（横帽 + 竖杆）看起来就是个字母 T，认不出来。
     // 针尖在左下，帽在右上。
-    let (ux, uy) = (0.7071, -0.7071);
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let (ux, uy) = (inv_sqrt2, -inv_sqrt2);
     let tip = pos2(c.x - 3.6, c.y + 3.6);
     let head = pos2(c.x + 1.8, c.y - 1.8);
     // 针身
     p.line_segment([tip, head], s);
     // 尖：从针尖再延一小段（收成一点）
-    p.line_segment([tip, pos2(tip.x - 1.4, tip.y + 1.4)], Stroke::new(1.6, color));
+    p.line_segment(
+        [tip, pos2(tip.x - 1.4, tip.y + 1.4)],
+        Stroke::new(1.6, color),
+    );
     // 帽：垂直于针身的一条短线
-    let (vx, vy) = (0.7071, 0.7071);
+    let (vx, vy) = (inv_sqrt2, inv_sqrt2);
     let w = if pinned { 3.4 } else { 2.9 };
     p.line_segment(
         [
@@ -154,14 +158,7 @@ pub fn paint_expand(p: &Painter, rect: Rect, color: egui::Color32) {
 }
 
 /// 画火柴盒内容。`rect` 是内容区（已扣掉外边距）。
-pub fn paint(
-    ui: &mut Ui,
-    rect: Rect,
-    d: &MiniData,
-    expand_hot: bool,
-    pin_hot: bool,
-    pinned: bool,
-) {
+pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: bool, pinned: bool) {
     let p = ui.painter();
 
     // 第一行：上行 / 下行两组数。
@@ -187,7 +184,7 @@ pub fn paint(
         p.text(
             pos2(x + 11.0, y1),
             Align2::LEFT_TOP,
-            &compact_bps(value),
+            compact_bps(value),
             FontId::monospace(NUM_SIZE),
             mx::PRIMARY,
         );
@@ -259,10 +256,7 @@ pub fn paint(
     // 顶上那条是装饰，这里这条是分组，后者才有信息量。
     let sep_y = rect.top() + 38.0;
     p.line_segment(
-        [
-            pos2(rect.left(), sep_y),
-            pos2(rect.right(), sep_y),
-        ],
+        [pos2(rect.left(), sep_y), pos2(rect.right(), sep_y)],
         Stroke::new(1.0, mx::BORDER),
     );
     // 曲线与分割线同宽（左右都贴到内容区两端），上行红、下行绿，共用同一个峰值刻度
@@ -279,12 +273,18 @@ pub fn paint(
     let step = 3.0;
     let mut x = wave_rect.left() + step;
     while x < wave_rect.right() - 0.5 {
-        p.line_segment([pos2(x, wave_rect.top()), pos2(x, wave_rect.bottom())], grid);
+        p.line_segment(
+            [pos2(x, wave_rect.top()), pos2(x, wave_rect.bottom())],
+            grid,
+        );
         x += step;
     }
     let mut y = wave_rect.top() + step;
     while y < wave_rect.bottom() - 0.5 {
-        p.line_segment([pos2(wave_rect.left(), y), pos2(wave_rect.right(), y)], grid);
+        p.line_segment(
+            [pos2(wave_rect.left(), y), pos2(wave_rect.right(), y)],
+            grid,
+        );
         y += step;
     }
     // 盘边
@@ -306,13 +306,21 @@ pub fn paint(
     paint_expand(
         p,
         expand_rect(rect),
-        if expand_hot { mx::PRIMARY } else { mx::SECONDARY },
+        if expand_hot {
+            mx::PRIMARY
+        } else {
+            mx::SECONDARY
+        },
     );
     paint_pin(
         p,
         pin_rect(rect),
         // 固定中就是「正在起作用」，用主色；未固定用次要色
-        if pinned || pin_hot { mx::PRIMARY } else { mx::SECONDARY },
+        if pinned || pin_hot {
+            mx::PRIMARY
+        } else {
+            mx::SECONDARY
+        },
         pinned,
     );
 }
@@ -462,7 +470,9 @@ mod tests {
             );
         }
         // 下行从竖线右边 9px 起，也不依赖上行的宽度
-        assert!(DOWN_DX > SEP_DX + 6.0, "竖线与下行要留出可辨认的间距");
+        const {
+            assert!(DOWN_DX > SEP_DX + 6.0, "竖线与下行要留出可辨认的间距");
+        }
     }
 
     /// 展开图标的热区必须整个落在窗口内，否则用户点不到那一角。

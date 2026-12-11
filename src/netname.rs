@@ -153,7 +153,14 @@ pub fn ip_payload(buf: &[u8]) -> Option<(IpAddr, IpAddr, u8, u16, u16, &[u8])> {
             d.copy_from_slice(&buf[24..40]);
             let l4 = &buf[40..40 + plen];
             l4_ports(proto, l4).map(|(sp, dp, p)| {
-                (IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(d)), proto, sp, dp, p)
+                (
+                    IpAddr::V6(Ipv6Addr::from(s)),
+                    IpAddr::V6(Ipv6Addr::from(d)),
+                    proto,
+                    sp,
+                    dp,
+                    p,
+                )
             })
         }
         _ => None,
@@ -210,7 +217,9 @@ pub fn dns_names(pkt: &[u8]) -> Vec<(IpAddr, String)> {
     let mut pos = 12usize;
     let mut qname = String::new();
     for qi in 0..qd {
-        let Some((name, next)) = read_name(pkt, pos) else { return out };
+        let Some((name, next)) = read_name(pkt, pos) else {
+            return out;
+        };
         if qi == 0 {
             qname = name;
         }
@@ -220,7 +229,9 @@ pub fn dns_names(pkt: &[u8]) -> Vec<(IpAddr, String)> {
         }
     }
     for _ in 0..an {
-        let Some((owner, next)) = read_name(pkt, pos) else { return out };
+        let Some((owner, next)) = read_name(pkt, pos) else {
+            return out;
+        };
         pos = next;
         if pos + 10 > pkt.len() {
             return out;
@@ -232,10 +243,19 @@ pub fn dns_names(pkt: &[u8]) -> Vec<(IpAddr, String)> {
             return out;
         }
         // 没有问题时（极少）退回 owner，至少比空着有信息
-        let label = if qname.is_empty() { owner } else { qname.clone() };
+        let label = if qname.is_empty() {
+            owner
+        } else {
+            qname.clone()
+        };
         match rtype {
             1 if rdlen == 4 => out.push((
-                IpAddr::V4(Ipv4Addr::new(pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3])),
+                IpAddr::V4(Ipv4Addr::new(
+                    pkt[pos],
+                    pkt[pos + 1],
+                    pkt[pos + 2],
+                    pkt[pos + 3],
+                )),
                 label,
             )),
             28 if rdlen == 16 => {
@@ -421,9 +441,8 @@ pub fn spawn(cache: Arc<Mutex<NameCache>>) -> Result<(), String> {
         .spawn(move || {
             let mut buf = vec![0u8; 65536];
             loop {
-                let n = unsafe {
-                    libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
-                };
+                let n =
+                    unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
                 if n <= 0 {
                     continue;
                 }
@@ -461,7 +480,14 @@ mod tests {
     }
 
     /// 把 L4 载荷裹成 IPv4 + TCP/UDP 包，模拟抓包拿到的东西。
-    fn wrap_v4(src: [u8; 4], dst: [u8; 4], proto: u8, sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    fn wrap_v4(
+        src: [u8; 4],
+        dst: [u8; 4],
+        proto: u8,
+        sport: u16,
+        dport: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let l4_len = if proto == 6 { 20 } else { 8 };
         let total = 20 + l4_len + payload.len();
         let mut p = vec![0u8; total];
@@ -497,7 +523,11 @@ mod tests {
     fn cname_chain_reports_the_name_that_was_asked_for() {
         let pkt = hex(include_str!("testdata/dns_cname_feishu.hex"));
         let got = dns_names(&pkt);
-        assert!(got.len() >= 10, "这是 17 条 A 记录的真实响应，只解出 {} 条", got.len());
+        assert!(
+            got.len() >= 10,
+            "这是 17 条 A 记录的真实响应，只解出 {} 条",
+            got.len()
+        );
         let names: std::collections::HashSet<&str> = got.iter().map(|(_, n)| n.as_str()).collect();
         assert_eq!(
             names.len(),
@@ -521,8 +551,14 @@ mod tests {
     #[test]
     fn parses_sni_from_a_real_client_hello() {
         let ch = hex(CH_HEX);
-        assert!(ch.len() > 1000, "真实 TLS1.3 ClientHello 带 PQ key share，就是这么大");
-        assert_eq!(sni_from_client_hello(&ch).as_deref(), Some("api.github.com"));
+        assert!(
+            ch.len() > 1000,
+            "真实 TLS1.3 ClientHello 带 PQ key share，就是这么大"
+        );
+        assert_eq!(
+            sni_from_client_hello(&ch).as_deref(),
+            Some("api.github.com")
+        );
     }
 
     #[test]
@@ -530,7 +566,10 @@ mod tests {
         // 抓包 snaplen 常见 256/512：SNI 在扩展区靠前，截断也要能读出来
         let ch = hex(CH_HEX);
         let cut = &ch[..400.min(ch.len())];
-        assert_eq!(sni_from_client_hello(cut).as_deref(), Some("api.github.com"));
+        assert_eq!(
+            sni_from_client_hello(cut).as_deref(),
+            Some("api.github.com")
+        );
         // 再狠一点，切到 SNI 之后就没了：返回 None 而不是 panic
         assert!(sni_from_client_hello(&ch[..40]).is_none());
     }
@@ -548,14 +587,7 @@ mod tests {
     fn observes_dns_answer_and_tls_hello_end_to_end() {
         let mut c = NameCache::default();
         // DNS 响应：从 53 端口回来
-        let pkt = wrap_v4(
-            [127, 0, 0, 53],
-            [127, 0, 0, 1],
-            17,
-            53,
-            40000,
-            DNS_ANSWER,
-        );
+        let pkt = wrap_v4([127, 0, 0, 53], [127, 0, 0, 1], 17, 53, 40000, DNS_ANSWER);
         observe(&pkt, &mut c);
         let ip = IpAddr::V4(Ipv4Addr::new(20, 205, 243, 168));
         assert_eq!(c.get(&ip), Some("api.github.com"), "DNS 答案要进缓存");
@@ -565,7 +597,11 @@ mod tests {
         let server = IpAddr::V4(Ipv4Addr::new(140, 82, 121, 5));
         let pkt = wrap_v4([192, 168, 1, 5], [140, 82, 121, 5], 6, 51000, 443, &ch);
         observe(&pkt, &mut c);
-        assert_eq!(c.get(&server), Some("api.github.com"), "SNI 要挂在目的 IP 上");
+        assert_eq!(
+            c.get(&server),
+            Some("api.github.com"),
+            "SNI 要挂在目的 IP 上"
+        );
     }
 
     #[test]
@@ -625,7 +661,10 @@ mod tests {
 
         let mut frag = ok.clone();
         frag[7] = 0x10; // fragment offset 非 0
-        assert!(ip_payload(&frag).is_none(), "非首片没有 L4 头，别当完整包解");
+        assert!(
+            ip_payload(&frag).is_none(),
+            "非首片没有 L4 头，别当完整包解"
+        );
 
         assert!(ip_payload(&ok[..10]).is_none(), "截断的 IP 头");
     }

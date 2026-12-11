@@ -157,7 +157,12 @@ impl Ledger {
         for day in first..=last {
             for r in self.read_day(day) {
                 if let Record::Flow {
-                    ts, key, name, up, down, ..
+                    ts,
+                    key,
+                    name,
+                    up,
+                    down,
+                    ..
                 } = r
                 {
                     if ts < since || ts > now {
@@ -306,9 +311,10 @@ impl FlowBucket {
             self.minute = Some(minute);
         }
         for (key, name, session, up, down, connects) in deltas {
-            let e = self.acc.entry(key.clone()).or_insert_with(|| {
-                (name.clone(), session.clone(), 0, 0, 0)
-            });
+            let e = self
+                .acc
+                .entry(key.clone())
+                .or_insert_with(|| (name.clone(), session.clone(), 0, 0, 0));
             e.2 += up;
             e.3 += down;
             e.4 += connects;
@@ -386,7 +392,14 @@ mod tests {
         .unwrap();
         let got = l.read_day(day_of(ts));
         assert_eq!(got.len(), 2, "两条都要读回来");
-        assert!(matches!(got[0], Record::Flow { up: 100, down: 900, .. }));
+        assert!(matches!(
+            got[0],
+            Record::Flow {
+                up: 100,
+                down: 900,
+                ..
+            }
+        ));
         assert!(matches!(got[1], Record::Action { ok: true, .. }));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -459,7 +472,10 @@ mod tests {
         // 同一分钟三帧
         assert!(b.push(minute + 1, &d(10, 20)).is_none());
         assert!(b.push(minute + 2, &d(10, 20)).is_none());
-        assert!(b.push(minute + 3, &d(0, 0)).is_none(), "第三帧没流量，只是累加 0");
+        assert!(
+            b.push(minute + 3, &d(0, 0)).is_none(),
+            "第三帧没流量，只是累加 0"
+        );
         // 换分钟 → 吐出上一分钟，累加值正确
         let out = b.push(minute + 61, &d(1, 1)).expect("换分钟必须吐出一条");
         assert_eq!(out.len(), 1);
@@ -503,7 +519,10 @@ mod tests {
         assert_eq!(&s[4..5], "-");
         assert_eq!(&s[7..8], "-");
         assert_eq!(&s[13..14], ":");
-        assert!(s.starts_with("2023") || s.starts_with("2024"), "1.7e9 秒是 2023 年末：{s}");
+        assert!(
+            s.starts_with("2023") || s.starts_with("2024"),
+            "1.7e9 秒是 2023 年末：{s}"
+        );
     }
 
     fn app(key: &str, up: u64, down: u64) -> crate::model::AppNet {
@@ -524,7 +543,11 @@ mod tests {
         let apps = vec![app("/usr/bin/curl#1000", 1000, 9000)];
         let d = flow_deltas(&mut prev, &apps);
         assert!(d.is_empty(), "首帧不该产生任何增量：{d:?}");
-        assert_eq!(prev.get("/usr/bin/curl#1000"), Some(&(1000, 9000)), "基线要记住");
+        assert_eq!(
+            prev.get("/usr/bin/curl#1000"),
+            Some(&(1000, 9000)),
+            "基线要记住"
+        );
 
         // 第二帧才记差值
         let apps = vec![app("/usr/bin/curl#1000", 1500, 9500)];

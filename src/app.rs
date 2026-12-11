@@ -3,11 +3,11 @@
 //! 排版纪律（跟机库一致）：所有列定宽、数字右对齐、等宽字体。数值从 9 B/s 涨到
 //! 900 MB/s 时列不能动——否则整张表每秒都在抖，看着累还容易点错。
 
-use crate::model::{AppNet, Cmd, Conn, SecurityLevel, Snapshot, human_bytes, human_rate};
+use crate::model::{human_bytes, human_rate, AppNet, Cmd, Conn, SecurityLevel, Snapshot};
 use crate::theme;
 use egui::{
-    Align, Align2, Button, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
-    CornerRadius, Stroke, StrokeKind, Ui, pos2, vec2,
+    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2,
+    Rect, RichText, Sense, Stroke, StrokeKind, Ui,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -272,7 +272,6 @@ impl Helper {
         writeln!(self.stdin, "{line}").map_err(|e| format!("给采集器发命令失败：{e}"))?;
         self.stdin.flush().map_err(|e| e.to_string())
     }
-
 }
 
 impl Sentinel {
@@ -351,9 +350,8 @@ impl Sentinel {
             conn_tab: ConnTab::default(),
             tray_rx: None,
             quitting: false,
-            qa_box_at: qa_box.then(|| {
-                std::time::Instant::now() + std::time::Duration::from_secs(4)
-            }),
+            qa_box_at: qa_box
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(4)),
             qa_back_at: None,
             qa_quit_at,
             qa_hide_at: std::env::var("FWMON_QA_HIDE")
@@ -560,7 +558,9 @@ impl Sentinel {
         ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
             10000.0, 10000.0,
         )));
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(980.0, 520.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+            980.0, 520.0,
+        )));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         // 弹回原位：小窗贴着右下角，不同时挪回去会变成「大窗出现在右下角」
         if let Some(r) = self.big_outer {
@@ -568,7 +568,9 @@ impl Sentinel {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         // 大窗不该钉在最上层
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal,
+        ));
     }
 
     /// 火柴盒形态下的一帧：只画那三行。
@@ -655,10 +657,7 @@ impl Sentinel {
                 }
                 if pin.clicked() {
                     self.mini_pinned = !self.mini_pinned;
-                    eprintln!(
-                        "火柴盒：置顶{}",
-                        if self.mini_pinned { "开" } else { "关" }
-                    );
+                    eprintln!("火柴盒：置顶{}", if self.mini_pinned { "开" } else { "关" });
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                             if self.mini_pinned {
@@ -826,7 +825,11 @@ impl Sentinel {
                 }
                 // helper 是 root，它的成功/失败界面看不到，只能靠这条通道回传。
                 if let Some(n) = &snap.notice {
-                    let color = if n.contains("失败") { theme::DANGER } else { theme::OK };
+                    let color = if n.contains("失败") {
+                        theme::DANGER
+                    } else {
+                        theme::OK
+                    };
                     self.notice = Some((n.clone(), color));
                 }
                 self.snap = snap;
@@ -840,8 +843,7 @@ impl Sentinel {
                 let _ = dead.child.wait();
             }
             if self.reconnect_at.is_none() {
-                self.reconnect_at =
-                    Some(std::time::Instant::now() + Duration::from_secs(1));
+                self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(1));
                 self.reconnect_tries = 0;
             }
             self.status = "采集器断开，正在重连…".into();
@@ -924,11 +926,38 @@ impl Sentinel {
         let s = ui.max_rect();
         const W: f32 = 5.0;
         let spots = [
-            (Rect::from_min_max(pos2(s.left(), s.top()), pos2(s.left() + W, s.bottom() - W)), D::West),
-            (Rect::from_min_max(pos2(s.right() - W, s.top()), pos2(s.right(), s.bottom() - W)), D::East),
-            (Rect::from_min_max(pos2(s.left() + W, s.bottom() - W), pos2(s.right() - W, s.bottom())), D::South),
-            (Rect::from_min_max(pos2(s.left(), s.bottom() - W), pos2(s.left() + W, s.bottom())), D::SouthWest),
-            (Rect::from_min_max(pos2(s.right() - W, s.bottom() - W), pos2(s.right(), s.bottom())), D::SouthEast),
+            (
+                Rect::from_min_max(pos2(s.left(), s.top()), pos2(s.left() + W, s.bottom() - W)),
+                D::West,
+            ),
+            (
+                Rect::from_min_max(
+                    pos2(s.right() - W, s.top()),
+                    pos2(s.right(), s.bottom() - W),
+                ),
+                D::East,
+            ),
+            (
+                Rect::from_min_max(
+                    pos2(s.left() + W, s.bottom() - W),
+                    pos2(s.right() - W, s.bottom()),
+                ),
+                D::South,
+            ),
+            (
+                Rect::from_min_max(
+                    pos2(s.left(), s.bottom() - W),
+                    pos2(s.left() + W, s.bottom()),
+                ),
+                D::SouthWest,
+            ),
+            (
+                Rect::from_min_max(
+                    pos2(s.right() - W, s.bottom() - W),
+                    pos2(s.right(), s.bottom()),
+                ),
+                D::SouthEast,
+            ),
         ];
         for (i, (rect, dir)) in spots.into_iter().enumerate() {
             let resp = ui.interact(rect, ui.id().with(("rsz", i)), Sense::drag());
@@ -970,8 +999,7 @@ impl Sentinel {
             Err(e) => {
                 self.reconnect_tries = self.reconnect_tries.saturating_add(1);
                 let secs = (1u64 << self.reconnect_tries.min(4)).min(30);
-                self.reconnect_at =
-                    Some(std::time::Instant::now() + Duration::from_secs(secs));
+                self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(secs));
                 self.status = format!("采集器断开，{secs} 秒后重试（{e}）");
             }
         }
@@ -1152,11 +1180,8 @@ impl Sentinel {
             .show(ui, |ui| {
                 let full = ui.available_rect_before_wrap();
                 // 先注册拖动区（底层），再放控件（上层）——反过来的话按钮点不动。
-                let drag = ui.interact(
-                    full,
-                    ui.id().with("titlebar_drag"),
-                    Sense::click_and_drag(),
-                );
+                let drag =
+                    ui.interact(full, ui.id().with("titlebar_drag"), Sense::click_and_drag());
                 if drag.drag_started() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
@@ -1178,9 +1203,11 @@ impl Sentinel {
                     // 颜色必须在绘制前定，而悬停结果绘制后才有——所以用上一帧的
                     // 悬停状态决定这一帧的颜色，差一帧肉眼看不出来。
                     let hot = self.link_hot;
-                    let text = RichText::new("· Skynet.Club")
-                        .size(10.5)
-                        .color(if hot { theme::TEXT } else { theme::FAINT });
+                    let text = RichText::new("· Skynet.Club").size(10.5).color(if hot {
+                        theme::TEXT
+                    } else {
+                        theme::FAINT
+                    });
                     let resp = ui
                         .add(egui::Label::new(text).sense(Sense::click()))
                         .on_hover_text("打开 skynet.club");
@@ -1340,14 +1367,12 @@ impl Sentinel {
             .exact_size(28.0)
             // 右边距取 12：和右侧详情卡的 inner_margin(12) 一致，
             // 底栏最右边的方向控件才会和上面 terminal 窗体的右边框落在同一条竖线上。
-            .frame(
-                Frame::NONE.fill(theme::BG).inner_margin(Margin {
-                    left: 14,
-                    right: 12,
-                    top: 4,
-                    bottom: 4,
-                }),
-            )
+            .frame(Frame::NONE.fill(theme::BG).inner_margin(Margin {
+                left: 14,
+                right: 12,
+                top: 4,
+                bottom: 4,
+            }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // 刚动过安全级别：先把这一档是什么意思说一句（3 秒）。
@@ -1418,12 +1443,7 @@ impl Sentinel {
         let p = ui.painter().clone();
 
         p.rect_filled(rect, 0.0, Color32::from_rgb(0x1b, 0x1b, 0x1b));
-        p.rect_stroke(
-            rect,
-            0.0,
-            Stroke::new(1.0, theme::SEP),
-            StrokeKind::Inside,
-        );
+        p.rect_stroke(rect, 0.0, Stroke::new(1.0, theme::SEP), StrokeKind::Inside);
 
         let cur_up = self.total.up.last().copied().unwrap_or(0.0);
         let cur_down = self.total.down.last().copied().unwrap_or(0.0);
@@ -1514,21 +1534,15 @@ impl Sentinel {
                         } else {
                             "未授权：只能看到自己用户下的联网进程"
                         };
-                        ui.label(
-                            RichText::new(msg)
-                            .size(12.0)
-                            .color(theme::FAINT),
-                        );
+                        ui.label(RichText::new(msg).size(12.0).color(theme::FAINT));
                     });
                     return;
                 }
 
                 for (idx, app) in visible.iter().enumerate() {
                     let sel = self.selected.as_deref() == Some(app.key.as_str());
-                    let (rect, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), ROW_H),
-                        Sense::hover(),
-                    );
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
 
                     let bg = if sel {
                         theme::ROW_SEL
@@ -1543,8 +1557,7 @@ impl Sentinel {
                     ui.painter().rect_filled(rect, 0.0, bg);
 
                     // 整行可点：列表只负责选，操控在右侧详情卡里
-                    let row_resp =
-                        ui.interact(rect, ui.id().with(("row", idx)), Sense::click());
+                    let row_resp = ui.interact(rect, ui.id().with(("row", idx)), Sense::click());
                     if row_resp.hovered() && !sel {
                         ui.painter().rect_filled(rect, 0.0, theme::ROW_HOVER);
                     }
@@ -1582,11 +1595,8 @@ impl Sentinel {
 
                     // 应用名 · 他人进程前面一个小圆点
                     if !app.mine {
-                        ui.painter().circle_filled(
-                            pos2(x + 2.0, y),
-                            2.6,
-                            theme::WARN,
-                        );
+                        ui.painter()
+                            .circle_filled(pos2(x + 2.0, y), 2.6, theme::WARN);
                     }
                     let name_x = if app.mine { x } else { x + 10.0 };
                     // 监听高危端口的应用名字用警示色，扫一眼就能挑出来
@@ -1601,10 +1611,28 @@ impl Sentinel {
                     } else {
                         theme::TEXT
                     };
-                    cell_text(ui, name_x, y, C_NAME - 14.0, &app.name, name_color, false, 12.0);
+                    cell_text(
+                        ui,
+                        name_x,
+                        y,
+                        C_NAME - 14.0,
+                        &app.name,
+                        name_color,
+                        false,
+                        12.0,
+                    );
                     x += C_NAME;
 
-                    cell_text(ui, x, y, C_VENDOR - 8.0, &app.vendor, theme::DIM, false, 11.5);
+                    cell_text(
+                        ui,
+                        x,
+                        y,
+                        C_VENDOR - 8.0,
+                        &app.vendor,
+                        theme::DIM,
+                        false,
+                        11.5,
+                    );
                     x += C_VENDOR;
 
                     cell_text(
@@ -1628,7 +1656,14 @@ impl Sentinel {
                     let (bw_v, bw_u) = human_rate(app.bps());
                     cell_num(ui, x, y, C_UP - 6.0, &format!("{up_v} {up_u}"), theme::DIM);
                     x += C_UP;
-                    cell_num(ui, x, y, C_DOWN - 6.0, &format!("{dn_v} {dn_u}"), theme::DIM);
+                    cell_num(
+                        ui,
+                        x,
+                        y,
+                        C_DOWN - 6.0,
+                        &format!("{dn_v} {dn_u}"),
+                        theme::DIM,
+                    );
                     x += C_DOWN;
                     cell_num(ui, x, y, C_BW - 6.0, &format!("{bw_v} {bw_u}"), theme::TEXT);
                     x += C_BW;
@@ -1674,7 +1709,9 @@ impl Sentinel {
         if !self.detail_open {
             return;
         }
-        let Some(sel) = self.selected.clone() else { return };
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
         let Some(app) = self.snap.apps.iter().find(|a| a.key == sel).cloned() else {
             return;
         };
@@ -1698,9 +1735,12 @@ impl Sentinel {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // 手绘的关闭叉：不依赖任何字形，跨平台一致
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                        let c = if resp.hovered() { theme::TEXT } else { theme::FAINT };
+                        let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                        let c = if resp.hovered() {
+                            theme::TEXT
+                        } else {
+                            theme::FAINT
+                        };
                         let r = rect.shrink(4.5);
                         let stroke = Stroke::new(1.4, c);
                         ui.painter()
@@ -1725,14 +1765,14 @@ impl Sentinel {
                     kv(ui, "会话", &app.session);
                 }
                 kv(ui, "用户", &format!("{}（uid {}）", app.user, app.uid));
-                kv(ui, "进程", &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)));
+                kv(
+                    ui,
+                    "进程",
+                    &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)),
+                );
                 kv(ui, "连接", &format!("{} 条", app.conns));
                 // 只有事件源真的在跑才显示；没有就别摆一个恒为 0 的噪音行
-                let conns_per_min = self
-                    .conn_rings
-                    .get(&app.key)
-                    .map(|r| r.sum())
-                    .unwrap_or(0);
+                let conns_per_min = self.conn_rings.get(&app.key).map(|r| r.sum()).unwrap_or(0);
                 if conns_per_min > 0 {
                     kv(ui, "新建连接", &format!("{conns_per_min} / 分钟"));
                 }
@@ -1760,12 +1800,12 @@ impl Sentinel {
                     .collect();
                 if !risky.is_empty() {
                     ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("高危端口").size(11.0).color(theme::DANGER));
                         ui.label(
-                            RichText::new("高危端口")
+                            RichText::new(risky.join("、"))
                                 .size(11.0)
                                 .color(theme::DANGER),
                         );
-                        ui.label(RichText::new(risky.join("、")).size(11.0).color(theme::DANGER));
                     });
                 }
                 kv(ui, "累计上行", &human_bytes(app.total_up));
@@ -1827,16 +1867,10 @@ impl Sentinel {
 
                 // tcp / udp 各占一个页签，一次只看一组。组内活跃的排前面——
                 // 否则一屏全是闲着的 LISTEN/UNCONN，在传数据的那几条被挤到看不见。
-                let mut tcp: Vec<&Conn> = app
-                    .conn_list
-                    .iter()
-                    .filter(|c| c.proto == "tcp")
-                    .collect();
-                let mut udp: Vec<&Conn> = app
-                    .conn_list
-                    .iter()
-                    .filter(|c| c.proto != "tcp")
-                    .collect();
+                let mut tcp: Vec<&Conn> =
+                    app.conn_list.iter().filter(|c| c.proto == "tcp").collect();
+                let mut udp: Vec<&Conn> =
+                    app.conn_list.iter().filter(|c| c.proto != "tcp").collect();
                 // 排序方向由底栏那对箭头决定：点 ↑ 谁在上传最多排最前，点 ↓ 按下行
                 let busy = |a: &&Conn, b: &&Conn| match self.conn_sort {
                     ConnSort::Up => b.up_bps.total_cmp(&a.up_bps),
@@ -1880,11 +1914,23 @@ impl Sentinel {
                         } else {
                             blink_level(self.up_blink, now)
                         };
-                        if dir_chip(ui, "下行", self.conn_sort == ConnSort::Down, theme::OK, down) {
+                        if dir_chip(
+                            ui,
+                            "下行",
+                            self.conn_sort == ConnSort::Down,
+                            theme::OK,
+                            down,
+                        ) {
                             set_sort = Some(ConnSort::Down);
                         }
                         ui.add_space(8.0 * 1.6); // 原 item_spacing 的 1.6 倍
-                        if dir_chip(ui, "上行", self.conn_sort == ConnSort::Up, theme::ACCENT, up) {
+                        if dir_chip(
+                            ui,
+                            "上行",
+                            self.conn_sort == ConnSort::Up,
+                            theme::ACCENT,
+                            up,
+                        ) {
                             set_sort = Some(ConnSort::Up);
                         }
                     });
@@ -1957,7 +2003,11 @@ impl Sentinel {
             self.toggle_block(&app);
         }
         if kill_req {
-            match kill_step(self.kill_confirm.as_ref(), &app.key, std::time::Instant::now()) {
+            match kill_step(
+                self.kill_confirm.as_ref(),
+                &app.key,
+                std::time::Instant::now(),
+            ) {
                 KillStep::Fire => {
                     self.send(Cmd::Kill {
                         key: app.key.clone(),
@@ -2010,7 +2060,6 @@ impl eframe::App for Sentinel {
         }
         self.handle_tray(ui.ctx());
 
-
         // 关窗口分两种：
         //   托盘菜单「退出」→ 摘规则、退 helper、真退出
         //   点标题栏的 X    → 收到托盘，采集和拦截继续跑（防火墙本该常驻）
@@ -2019,7 +2068,8 @@ impl eframe::App for Sentinel {
                 CloseAction::Exit => self.shutdown(),
                 CloseAction::Hide => {
                     // 吃掉这次关闭请求，改成隐藏
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     if self.mini_mode {
                         // 火柴盒形态下收到关窗：回大窗。
                         // 去"最小化"会把 208×88 的小窗也收起来，用户就没有任何入口了。
@@ -2033,7 +2083,10 @@ impl eframe::App for Sentinel {
 
         // 键盘兜底：Ctrl+Q 真退出（摘规则、退 helper）。
         // 鼠标/托盘都有可能失灵，至少留一条一定能走的路。
-        if ui.ctx().input(|i| i.modifiers.command && i.key_pressed(egui::Key::Q)) {
+        if ui
+            .ctx()
+            .input(|i| i.modifiers.command && i.key_pressed(egui::Key::Q))
+        {
             self.shutdown();
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -2059,8 +2112,8 @@ fn load_app_icon(ctx: &egui::Context) -> egui::TextureHandle {
     const PNG: &[u8] = include_bytes!("../assets/icon-64.png");
 
     // 解码失败不能让整个界面起不来：画个空占位就行。
-    let img =
-        decode_icon(PNG).unwrap_or_else(|| egui::ColorImage::filled([64, 64], egui::Color32::TRANSPARENT));
+    let img = decode_icon(PNG)
+        .unwrap_or_else(|| egui::ColorImage::filled([64, 64], egui::Color32::TRANSPARENT));
     ctx.load_texture("app-icon", img, egui::TextureOptions::LINEAR)
 }
 
@@ -2110,7 +2163,11 @@ fn header_row(ui: &mut Ui, wave_w: f32, sort: SortBy) -> Option<SortBy> {
     ] {
         let active = col.is_some() && col == Some(sort);
         let color = if active { theme::TEXT } else { theme::FAINT };
-        let align = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+        let align = if right {
+            Align2::RIGHT_CENTER
+        } else {
+            Align2::LEFT_CENTER
+        };
         let px = if right { x + w - 6.0 } else { x };
         ui.painter()
             .text(pos2(px, y), align, label, FontId::proportional(10.5), color);
@@ -2354,7 +2411,14 @@ fn short_exe(exe: &str) -> String {
     };
     if s.chars().count() > 40 {
         let head: String = s.chars().take(18).collect();
-        let tail: String = s.chars().rev().take(18).collect::<String>().chars().rev().collect();
+        let tail: String = s
+            .chars()
+            .rev()
+            .take(18)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         s = format!("{head}…{tail}");
     }
     s
@@ -2378,7 +2442,11 @@ enum KillStep {
     Fire,
 }
 
-fn kill_step(armed: Option<&(String, std::time::Instant)>, key: &str, now: std::time::Instant) -> KillStep {
+fn kill_step(
+    armed: Option<&(String, std::time::Instant)>,
+    key: &str,
+    now: std::time::Instant,
+) -> KillStep {
     match armed {
         Some((k, until)) if k == key && *until > now => KillStep::Fire,
         _ => KillStep::Arm(now + std::time::Duration::from_secs(3)),
@@ -2420,8 +2488,14 @@ fn paint_action_icon(p: &egui::Painter, r: Rect, icon: ActionIcon, color: Color3
         }
         ActionIcon::Check => {
             p.circle_stroke(c, 6.0, stroke);
-            p.line_segment([pos2(c.x - 2.8, c.y + 0.1), pos2(c.x - 0.7, c.y + 2.2)], stroke);
-            p.line_segment([pos2(c.x - 0.7, c.y + 2.2), pos2(c.x + 3.0, c.y - 2.3)], stroke);
+            p.line_segment(
+                [pos2(c.x - 2.8, c.y + 0.1), pos2(c.x - 0.7, c.y + 2.2)],
+                stroke,
+            );
+            p.line_segment(
+                [pos2(c.x - 0.7, c.y + 2.2), pos2(c.x + 3.0, c.y - 2.3)],
+                stroke,
+            );
         }
         ActionIcon::Power => {
             // -60° → 240°（递增，经底部绕行）：缺口留在正上方，竖线从缺口穿进去。
@@ -2456,7 +2530,8 @@ fn action_button(
     const PAD: f32 = 11.0;
     const ICON: f32 = 14.0;
     const GAP: f32 = 7.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(PAD + ICON + GAP + tw + PAD, 30.0), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(PAD + ICON + GAP + tw + PAD, 30.0), Sense::click());
     let bg = if resp.hovered() {
         mix_color(fill, Color32::WHITE, 0.07)
     } else {
@@ -2507,12 +2582,19 @@ fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
     if bg != Color32::TRANSPARENT {
         p.rect_filled(rect, CornerRadius::same(2), bg);
     }
-    let c = if resp.hovered() { theme::TEXT } else { theme::DIM };
+    let c = if resp.hovered() {
+        theme::TEXT
+    } else {
+        theme::DIM
+    };
     let stroke = Stroke::new(1.2, c);
     let r = rect.shrink(9.0);
     match kind {
         WinBtn::Min => {
-            p.line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], stroke);
+            p.line_segment(
+                [pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)],
+                stroke,
+            );
         }
         WinBtn::Max => {
             p.rect_stroke(r, CornerRadius::same(0), stroke, StrokeKind::Inside);
@@ -2561,7 +2643,11 @@ fn blink_level(at: Option<std::time::Instant>, now: std::time::Instant) -> f32 {
 /// 两个颜色按 t 混合（0 = 全 a，1 = 全 b）。
 fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let f = |x: u8, y: u8| {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
@@ -2643,7 +2729,11 @@ fn visible_apps<'a>(
 fn level_switch(ui: &mut Ui, cur: SecurityLevel) -> Option<SecurityLevel> {
     const SEG: f32 = 30.0;
     const H: f32 = 16.0;
-    let levels = [SecurityLevel::Low, SecurityLevel::Medium, SecurityLevel::High];
+    let levels = [
+        SecurityLevel::Low,
+        SecurityLevel::Medium,
+        SecurityLevel::High,
+    ];
     let (rect, resp) = ui.allocate_exact_size(vec2(SEG * 3.0, H), Sense::click_and_drag());
     let p = ui.painter();
     // 轨道
@@ -2661,7 +2751,11 @@ fn level_switch(ui: &mut Ui, cur: SecurityLevel) -> Option<SecurityLevel> {
             Align2::CENTER_CENTER,
             lv.label(),
             FontId::proportional(10.5),
-            if *lv == cur { theme::TEXT } else { theme::FAINT },
+            if *lv == cur {
+                theme::TEXT
+            } else {
+                theme::FAINT
+            },
         );
     }
     if resp.hovered() {
@@ -2681,9 +2775,7 @@ fn level_switch(ui: &mut Ui, cur: SecurityLevel) -> Option<SecurityLevel> {
 fn sort_apps(list: &mut [&AppNet], by: SortBy, frozen: &HashMap<String, f64>) {
     match by {
         SortBy::Flow => {}
-        SortBy::Name => {
-            list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        }
+        SortBy::Name => list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
         // 用点表头那一刻冻下来的值排序，不用实时 bps：实时值每秒都在变，
         // 行序跟着跳，用户点按钮时会点到已经移位的那一行。
         // 点之后才出现的应用不在冻结表里，退回它自己的实时值（只影响新行插在哪）。
@@ -2859,8 +2951,20 @@ fn conn_row(ui: &mut Ui, c: &Conn, sort: ConnSort) {
     let x = rect.left();
     let (port, peer, state) = conn_parts(c);
     let mono = FontId::monospace(10.5);
-    p.text(pos2(x + 26.0, cy), Align2::RIGHT_CENTER, port, mono.clone(), main);
-    p.text(pos2(x + 30.0, cy), Align2::LEFT_CENTER, "->", mono.clone(), dim);
+    p.text(
+        pos2(x + 26.0, cy),
+        Align2::RIGHT_CENTER,
+        port,
+        mono.clone(),
+        main,
+    );
+    p.text(
+        pos2(x + 30.0, cy),
+        Align2::LEFT_CENTER,
+        "->",
+        mono.clone(),
+        dim,
+    );
     // 对端列定宽 96px、状态列从 x+146 起。原来对端只按「16 个字符」收窄，
     // 而 16 字符在 10.5px 等宽里是 104px —— 比列宽宽 2px，长地址会直接顶到状态上，
     // 屏幕上就是 `218.11.15.33:443EST` 这种粘在一起的样子。改成按像素截断，两套口径合一。
@@ -3023,10 +3127,7 @@ mod tests {
         frame(&ctx, &mut s, vec![]);
         // 第二行的中心：标题栏 34 + 工具栏 46 + 总览 96 + 间距 6 + 表头 24 + 行高 32 * 1.5。
         // 这几段高度都是写死的常量，改布局时必须同步改这里。
-        let pos = pos2(
-            300.0,
-            34.0 + 46.0 + 96.0 + 6.0 + 24.0 + 32.0 * 1.5,
-        );
+        let pos = pos2(300.0, 34.0 + 46.0 + 96.0 + 6.0 + 24.0 + 32.0 * 1.5);
         let btn = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -3036,11 +3137,7 @@ mod tests {
         frame(&ctx, &mut s, vec![egui::Event::PointerMoved(pos)]);
         frame(&ctx, &mut s, vec![btn(true)]);
         frame(&ctx, &mut s, vec![btn(false)]);
-        assert_eq!(
-            s.selected.as_deref(),
-            Some("k2"),
-            "点第二行应该选中 k2"
-        );
+        assert_eq!(s.selected.as_deref(), Some("k2"), "点第二行应该选中 k2");
     }
 
     /// 字段定长：对端最多 21 字符、状态最多 6 字符，否则竖列会歪。
@@ -3051,7 +3148,10 @@ mod tests {
         assert!(
             PEER_X + PEER_W + 2.0 + STATE_W <= UP_X,
             "对端/状态/上行三列区间重叠：{} + {} + 2 + {} > {}",
-            PEER_X, PEER_W, STATE_W, UP_X
+            PEER_X,
+            PEER_W,
+            STATE_W,
+            UP_X
         );
         assert!(UP_X < DOWN_X, "上行列必须在上行左边");
 
@@ -3141,11 +3241,7 @@ mod tests {
         s.selected = Some("k1".into());
         s.user_picked = true;
         s.sync_selection();
-        assert_eq!(
-            s.selected.as_deref(),
-            Some("k1"),
-            "用户的选择不能被翻回去"
-        );
+        assert_eq!(s.selected.as_deref(), Some("k1"), "用户的选择不能被翻回去");
     }
 
     /// 没有 pinned 时默认跟第一行；用户点过之后就不再自动跟。
@@ -3176,9 +3272,15 @@ mod tests {
         assert_eq!(kill_step(Some(&armed), "k1", now), KillStep::Fire);
         // 已过期 → 重新上膛
         let expired = ("k1".to_string(), now - std::time::Duration::from_millis(1));
-        assert!(matches!(kill_step(Some(&expired), "k1", now), KillStep::Arm(_)));
+        assert!(matches!(
+            kill_step(Some(&expired), "k1", now),
+            KillStep::Arm(_)
+        ));
         // 上膛的是别的应用 → 不能替它开火
-        assert!(matches!(kill_step(Some(&armed), "k2", now), KillStep::Arm(_)));
+        assert!(matches!(
+            kill_step(Some(&armed), "k2", now),
+            KillStep::Arm(_)
+        ));
     }
 
     /// 关窗口的行为。这条判错了就是「关了窗口再也找不到」或者「想常驻却退出了」。
@@ -3247,10 +3349,19 @@ mod tests {
         // 亮起：上行仍偏蓝、下行仍偏绿，而且比熄灭亮得多
         let blue = lamp_color(theme::ACCENT, 1.0);
         let green = lamp_color(theme::OK, 1.0);
-        assert!(blue.b() > blue.r() && blue.b() > blue.g(), "上行是浅蓝：{blue:?}");
-        assert!(green.g() > green.r() && green.g() > green.b(), "下行是浅绿：{green:?}");
+        assert!(
+            blue.b() > blue.r() && blue.b() > blue.g(),
+            "上行是浅蓝：{blue:?}"
+        );
+        assert!(
+            green.g() > green.r() && green.g() > green.b(),
+            "下行是浅绿：{green:?}"
+        );
         let lum = |c: Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
-        assert!(lum(blue) > lum(LAMP_OFF) * 2, "亮起要明显更亮：{blue:?} vs {LAMP_OFF:?}");
+        assert!(
+            lum(blue) > lum(LAMP_OFF) * 2,
+            "亮起要明显更亮：{blue:?} vs {LAMP_OFF:?}"
+        );
 
         // 中间档要在「熄灭」与「亮起」之间单调过渡，不能跳
         let mid = lamp_color(theme::ACCENT, 0.5);
@@ -3289,7 +3400,10 @@ mod tests {
         s3.selected = Some("k1".into());
         s3.detail_open = false;
         s3.update_blink();
-        assert!(s3.down_blink.is_none() && s3.up_blink.is_none(), "没有窗体就没有记录更新");
+        assert!(
+            s3.down_blink.is_none() && s3.up_blink.is_none(),
+            "没有窗体就没有记录更新"
+        );
     }
 
     /// 电源符的弧：两端都在上半平面，且真的绕过底部——缺口朝上，竖线才像插进开关。
@@ -3384,7 +3498,11 @@ mod tests {
 
         // 长中文名必须被截到列内，且以 ASCII 收尾
         let shown = fit_text("微信开发者工具后台常驻进程", w, size);
-        assert!(width(&shown) <= w, "{shown:?} 占 {}px，列只有 {w}px", width(&shown));
+        assert!(
+            width(&shown) <= w,
+            "{shown:?} 占 {}px，列只有 {w}px",
+            width(&shown)
+        );
         assert!(shown.ends_with(".."), "必须用 ASCII 的 .. 收尾：{shown:?}");
         assert!(!shown.is_ascii(), "不该把中文整段吞掉：{shown:?}");
         assert!(shown.starts_with("微信"), "开头要留得下：{shown:?}");
@@ -3503,7 +3621,10 @@ mod tests {
             ..Default::default()
         };
         assert!(matches_filter(&a, "", false, false));
-        assert!(matches_filter(&a, "wechat", false, false), "名字应大小写不敏感");
+        assert!(
+            matches_filter(&a, "wechat", false, false),
+            "名字应大小写不敏感"
+        );
         assert!(matches_filter(&a, "腾讯", false, false), "厂商也要能搜");
         assert!(matches_filter(&a, "skynet", false, false), "用户也要能搜");
         assert!(!matches_filter(&a, "飞书", false, false));
@@ -3552,7 +3673,11 @@ mod tests {
         assert_eq!(ConnTab::default(), ConnTab::Tcp);
         assert_eq!(next_tab(ConnTab::Tcp), ConnTab::Udp);
         assert_eq!(next_tab(ConnTab::Udp), ConnTab::Tcp);
-        assert_eq!(next_tab(next_tab(ConnTab::Tcp)), ConnTab::Tcp, "两下要回到原处");
+        assert_eq!(
+            next_tab(next_tab(ConnTab::Tcp)),
+            ConnTab::Tcp,
+            "两下要回到原处"
+        );
     }
 
     /// 总览波形取的是全机合计，不是某一个应用。

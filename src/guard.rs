@@ -53,7 +53,9 @@ pub const HIGH_RISK_PORTS: &[(u16, &str)] = &[
 const MEDIUM_PORTS: &[u16] = &[3389, 5900, 5901, 5938, 4899, 23, 445, 135, 139, 512, 513];
 
 /// 高级再加这一批：数据库与管理面板。误暴露到公网就是被拖库/被控制。
-const HIGH_EXTRA_PORTS: &[u16] = &[3306, 5432, 6379, 11211, 27017, 9200, 2375, 5985, 5986, 10000];
+const HIGH_EXTRA_PORTS: &[u16] = &[
+    3306, 5432, 6379, 11211, 27017, 9200, 2375, 5985, 5986, 10000,
+];
 
 /// 某个级别要挡的端口。低 = 空。
 pub fn ports_for(level: SecurityLevel) -> Vec<u16> {
@@ -82,7 +84,9 @@ fn parse_counters(json: &[u8]) -> (u64, u64) {
     };
     if let Some(items) = doc.get("nftables").and_then(|v| v.as_array()) {
         for item in items {
-            let Some(rule) = item.get("rule") else { continue };
+            let Some(rule) = item.get("rule") else {
+                continue;
+            };
             // 真实输出里 counter 是 expr 数组里的一个元素（跟 match/drop 并列），
             // 不在 rule 顶层。照顶层找的话永远读回 0，而且看起来很"正常"。
             if let Some(exprs) = rule.get("expr").and_then(|v| v.as_array()) {
@@ -134,12 +138,20 @@ fn parse_rules_doc(text: &str) -> (std::collections::HashSet<String>, Option<Sec
     let level = doc
         .get("security_level")
         .and_then(|v| v.as_str())
-        .and_then(|s| serde_json::from_value::<SecurityLevel>(serde_json::Value::String(s.into())).ok())
+        .and_then(|s| {
+            serde_json::from_value::<SecurityLevel>(serde_json::Value::String(s.into())).ok()
+        })
         // 旧格式：high_risk_guard: true/false → 中 / 低
         .or_else(|| {
             doc.get("high_risk_guard")
                 .and_then(|v| v.as_bool())
-                .map(|on| if on { SecurityLevel::Medium } else { SecurityLevel::Low })
+                .map(|on| {
+                    if on {
+                        SecurityLevel::Medium
+                    } else {
+                        SecurityLevel::Low
+                    }
+                })
         });
     (rules, level)
 }
@@ -322,7 +334,9 @@ impl Guard {
             if c.proto != "tcp" || c.listen {
                 continue;
             }
-            let Some((ip, port)) = c.peer.rsplit_once(':') else { continue };
+            let Some((ip, port)) = c.peer.rsplit_once(':') else {
+                continue;
+            };
             if ip.is_empty() || port == "*" || port.is_empty() {
                 continue;
             }
@@ -378,7 +392,9 @@ impl Guard {
 
     fn restore_pids(&self, pids: &[i32]) {
         for pid in pids {
-            let Some(orig) = self.origins.get(pid) else { continue };
+            let Some(orig) = self.origins.get(pid) else {
+                continue;
+            };
             if !Path::new(&format!("/proc/{pid}")).exists() {
                 continue; // 进程已经没了，不用管
             }
@@ -392,7 +408,9 @@ impl Guard {
     /// 重写 nft 表。表小、条数少，整表重写比增量维护简单且不会残留。
     fn apply(&self) -> Result<(), String> {
         // 先删旧表（不存在就忽略），避免重复规则堆积。
-        let _ = Command::new("nft").args(["delete", "table", "inet", TABLE]).output();
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", TABLE])
+            .output();
 
         let script = self.build_script();
         if script.is_empty() {
@@ -546,17 +564,22 @@ impl Guard {
 
     /// 独立恢复入口：`fwhelper --release`。给手工收拾残局用。
     pub fn recover_from_disk() -> Result<String, String> {
-        let text = std::fs::read_to_string(STATE_FILE).map_err(|e| format!("读不到 {STATE_FILE}：{e}"))?;
+        let text =
+            std::fs::read_to_string(STATE_FILE).map_err(|e| format!("读不到 {STATE_FILE}：{e}"))?;
         let doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         let empty = std::collections::HashMap::<String, String>::new();
         let origins = doc
             .get("origins")
             .and_then(|v| serde_json::from_value::<HashMap<String, String>>(v.clone()).ok())
             .unwrap_or(empty);
-        let _ = Command::new("nft").args(["delete", "table", "inet", TABLE]).output();
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", TABLE])
+            .output();
         let mut n = 0;
         for (pid, orig) in origins {
-            let Ok(pid) = pid.parse::<i32>() else { continue };
+            let Ok(pid) = pid.parse::<i32>() else {
+                continue;
+            };
             if !Path::new(&format!("/proc/{pid}")).exists() {
                 continue;
             }
@@ -615,7 +638,11 @@ mod tests {
                      {"drop": null}]}},
           {"rule": {"expr": [{"counter": {"packets": 7, "bytes": 420}}, {"drop": null}]}}
         ]}"#;
-        assert_eq!(parse_counters(j), (10, 600), "expr 里的 counter 要读出来并累加");
+        assert_eq!(
+            parse_counters(j),
+            (10, 600),
+            "expr 里的 counter 要读出来并累加"
+        );
 
         assert_eq!(parse_counters(b""), (0, 0), "空输入不能 panic");
         assert_eq!(parse_counters(b"not json"), (0, 0), "坏 JSON 不能 panic");
@@ -645,7 +672,10 @@ mod tests {
         let on = g.build_script();
         assert!(on.contains("hook input"), "开着必须有 input 链:\n{on}");
         assert!(on.contains("3389"), "3389 要在拦截列表里:\n{on}");
-        assert!(on.contains("ct state new"), "只挡新建连接，别掐已有的:\n{on}");
+        assert!(
+            on.contains("ct state new"),
+            "只挡新建连接，别掐已有的:\n{on}"
+        );
         assert!(!on.contains(" 22,"), "不能把 SSH 挡了:\n{on}");
         println!("---SCRIPT---\n{on}---END---");
 
@@ -667,7 +697,8 @@ mod tests {
         assert_eq!(g.pending().len(), 1, "还没生效的规则应出现在 pending 里");
 
         // 模拟生效
-        g.blocked.insert("/usr/bin/wechat#1000".to_string(), vec![123]);
+        g.blocked
+            .insert("/usr/bin/wechat#1000".to_string(), vec![123]);
         assert_eq!(g.pending().len(), 0, "生效之后不该再算 pending");
         assert_eq!(g.rule_count(), 1, "生效与否不影响规则数");
 
@@ -712,15 +743,25 @@ mod tests {
     /// 三档的端口集合必须是「低 ⊂ 中 ⊂ 高」，高级真的覆盖数据库与管理面板。
     #[test]
     fn security_levels_widen_the_port_set() {
-        assert!(ports_for(SecurityLevel::Low).is_empty(), "低档不自动挡任何端口");
+        assert!(
+            ports_for(SecurityLevel::Low).is_empty(),
+            "低档不自动挡任何端口"
+        );
         let medium = ports_for(SecurityLevel::Medium);
         let high = ports_for(SecurityLevel::High);
         assert_eq!(medium.len(), 11, "中级 11 个：{medium:?}");
         assert_eq!(high.len(), 21, "高级 21 个：{high:?}");
         assert!(medium.iter().all(|p| high.contains(p)), "高级必须包含中级");
-        assert!(high.contains(&6379) && high.contains(&3306), "高级要挡数据库端口");
+        assert!(
+            high.contains(&6379) && high.contains(&3306),
+            "高级要挡数据库端口"
+        );
         assert!(!medium.contains(&6379), "中级不碰数据库端口");
-        for lv in [SecurityLevel::Low, SecurityLevel::Medium, SecurityLevel::High] {
+        for lv in [
+            SecurityLevel::Low,
+            SecurityLevel::Medium,
+            SecurityLevel::High,
+        ] {
             assert!(!ports_for(lv).contains(&22), "SSH 任何一档都不能挡");
         }
     }
@@ -732,7 +773,10 @@ mod tests {
         g.blocked.clear();
         g.level = SecurityLevel::High;
         let script = g.build_script();
-        assert!(script.contains("iifname != \"lo\""), "必须排除 lo：\n{script}");
+        assert!(
+            script.contains("iifname != \"lo\""),
+            "必须排除 lo：\n{script}"
+        );
         assert!(script.contains("6379"), "高级要挡 6379：\n{script}");
         assert!(script.contains("ct state new"), "只挡新建连接：\n{script}");
         assert!(script.contains("policy accept"), "默认放行：\n{script}");
@@ -756,7 +800,11 @@ mod tests {
         // 用真实生成函数，别再手抄一份规则串——抄本改了、正本没改，测试还是绿的
         let script = g.build_script();
         assert!(script.contains("policy accept"), "默认策略必须是放行");
-        assert_eq!(script.matches("drop").count(), 1, "只 drop 点过的那个 cgroup");
+        assert_eq!(
+            script.matches("drop").count(),
+            1,
+            "只 drop 点过的那个 cgroup"
+        );
         assert!(script.contains(&format!("fwmon/{}", cg_name("/usr/bin/x#0"))));
         assert!(script.contains("counter"), "要有内核计数器：\n{script}");
     }
