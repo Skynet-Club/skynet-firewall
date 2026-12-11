@@ -1,0 +1,20 @@
+name: windows-ci
+# Manual baseline until the Windows port is green. A red run is a finding,
+# not a release failure; record the failing command in the migration notes.
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-port]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo check --offline
